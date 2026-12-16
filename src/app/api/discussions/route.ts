@@ -1,192 +1,130 @@
 import { NextResponse } from "next/server";
 import { unstable_noStore as noStore } from "next/cache";
 import { db } from "@/db";
-import { courses, sessions, prompts, questions } from "@/db/schema";
-import { eq, and, inArray, asc, ne, sql, or, isNull } from "drizzle-orm";
+import { courses, sessions, prompts, questions, promptResponses } from "@/db/schema";
+import { eq, and, inArray, asc, sql, or, isNull } from "drizzle-orm";
+import { ensureSchema } from "@/db/ensure-schema";
+import { NO_CACHE } from "@/lib/server";
 
-// Next.js のルートキャッシュを完全無効化（削除・非公開の即時反映のため必須）
+// Next.js のキャッシュを無効化（削除・非公開の即時反映のため）
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 export const fetchCache = "force-no-store";
 
-const NO_CACHE = { "Cache-Control": "no-store, no-cache, must-revalidate" };
-
-// 学生用: トップページ向けに実施中・質問受付中・アーカイブを一括返却
-export async function GET(_req: Request) {
+/**
+ * 学生トップページ用:
+ *  - active: いま回答を受け付けているGW（自分の回答数つき）
+ *  - courses: 公開中の授業（アーカイブ済みは除外）
+ * クエリ: ?clientId=...（自分の回答数を数えるため。省略可）
+ */
+export async function GET(req: Request) {
   noStore();
+  const empty = { active: [], courses: [] };
   try {
-    // 1. 公開中の授業
-    const visibleCourses = await db
-      .select({ id: courses.id, name: courses.name })
-      .from(courses)
-      .where(eq(courses.isVisible, true))
-      .orderBy(asc(courses.createdAt));
+    await ensureSchema();
+    const clientId = new URL(req.url).searchParams.get("clientId") ?? "";
 
-    if (visibleCourses.length === 0) {
-      return NextResponse.json({ active: [], questionCourses: [], archived: [], courses: [] }, { headers: NO_CACHE });
-    }
+    const visibleCourses = await db
+      .select({
+        id: courses.id,
+        name: courses.name,
+        academicYear: courses.academicYear,
+        questionsOpen: courses.questionsOpen,
+      })
+      .from(courses)
+      .where(and(eq(courses.isVisible, true), eq(courses.isArchived, false)))
+      .orderBy(asc(courses.createdAt));
+    if (visibleCourses.length === 0) return NextResponse.json(empty, { headers: NO_CACHE });
 
     const courseIds = visibleCourses.map((c) => c.id);
-    const courseMap = new Map(visibleCourses.map((c) => [c.id, c.name]));
+    const courseName = new Map(visibleCourses.map((c) => [c.id, c.name]));
 
-    // 1.5 質問件数（授業別: pending/answered）
-    const qCountRows = await db
-      .select({
-        courseId: questions.courseId,
-        status: questions.status,
-        count: sql<number>`cast(count(*) as int)`,
-      })
+    // 質問件数
+    const qRows = await db
+      .select({ courseId: questions.courseId, status: questions.status, n: sql<number>`cast(count(*) as int)` })
       .from(questions)
-      .where(
-        and(
-          eq(questions.isDeleted, false),
-          inArray(questions.courseId, courseIds)
-        )
-      )
+      .where(and(eq(questions.isDeleted, false), inArray(questions.courseId, courseIds)))
       .groupBy(questions.courseId, questions.status);
-
-    const qCountMap: Record<number, { pending: number; answered: number }> = {};
-    qCountRows.forEach((r) => {
+    const qMap = new Map<number, { pending: number; answered: number }>();
+    qRows.forEach((r) => {
       if (r.courseId == null) return;
-      if (!qCountMap[r.courseId]) qCountMap[r.courseId] = { pending: 0, answered: 0 };
-      if (r.status === "pending") qCountMap[r.courseId].pending = r.count;
-      if (r.status === "answered") qCountMap[r.courseId].answered = r.count;
+      const cur = qMap.get(r.courseId) ?? { pending: 0, answered: 0 };
+      if (r.status === "pending") cur.pending = r.n;
+      if (r.status === "answered") cur.answered = r.n;
+      qMap.set(r.courseId, cur);
     });
 
-    const questionCoursesWithCounts = visibleCourses.map((c) => ({
-      ...c,
-      pendingCount: qCountMap[c.id]?.pending ?? 0,
-      answeredCount: qCountMap[c.id]?.answered ?? 0,
-    }));
-
-    // 2. 非削除セッション（全件、sortOrder ASC → createdAt ASC の順）
-    //    isDeleted を SELECT に含め、JS レベルでも二重フィルタする
-    const rawSessions = await db
+    // 公開中セッション
+    const sessionRows = await db
       .select({
         id: sessions.id,
         courseId: sessions.courseId,
         title: sessions.title,
-        isOpen: sessions.isOpen,
         discussionOpen: sessions.discussionOpen,
-        sortOrder: sessions.sortOrder,
-        isDeleted: sessions.isDeleted,
-        createdAt: sessions.createdAt,
       })
       .from(sessions)
       .where(
         and(
           eq(sessions.isDeleted, false),
-          ne(sessions.isDeleted, true),          // 二重フィルタ（念のため）
-          inArray(sessions.courseId, courseIds),
           eq(sessions.isVisible, true),
+          inArray(sessions.courseId, courseIds),
           or(isNull(sessions.publishAt), sql`${sessions.publishAt} <= now()`)
         )
       )
       .orderBy(asc(sessions.sortOrder), asc(sessions.createdAt));
 
-    // JS レベルでも削除済みを除外（DBフィルタの結果を検証しつつ保護）
-    const allSessions = rawSessions.filter((s) => s.isDeleted === false);
+    const sessionCount = new Map<number, number>();
+    sessionRows.forEach((s) => sessionCount.set(s.courseId, (sessionCount.get(s.courseId) ?? 0) + 1));
 
-    // デバッグログ: DB と JS フィルタの差を記録
-    if (rawSessions.length !== allSessions.length) {
-      console.warn(
-        `[discussions] DB filter missed ${rawSessions.length - allSessions.length} deleted sessions!`,
-        rawSessions.filter((s) => s.isDeleted !== false).map((s) => s.id)
-      );
+    const activeSessions = sessionRows.filter((s) => s.discussionOpen);
+    const promptCount = new Map<number, number>();
+    const answered = new Map<number, number>();
+    if (activeSessions.length > 0) {
+      const ids = activeSessions.map((s) => s.id);
+      const pRows = await db
+        .select({ sessionId: prompts.sessionId, n: sql<number>`cast(count(*) as int)` })
+        .from(prompts)
+        .where(and(inArray(prompts.sessionId, ids), eq(prompts.isDeleted, false)))
+        .groupBy(prompts.sessionId);
+      pRows.forEach((r) => promptCount.set(r.sessionId, r.n));
+      if (clientId) {
+        const aRows = await db
+          .select({ sessionId: prompts.sessionId, n: sql<number>`cast(count(*) as int)` })
+          .from(promptResponses)
+          .innerJoin(prompts, eq(prompts.id, promptResponses.promptId))
+          .where(
+            and(
+              inArray(prompts.sessionId, ids),
+              eq(prompts.isDeleted, false),
+              eq(promptResponses.clientId, clientId)
+            )
+          )
+          .groupBy(prompts.sessionId);
+        aRows.forEach((r) => answered.set(r.sessionId, r.n));
+      }
     }
 
-    if (allSessions.length === 0) {
-      return NextResponse.json({
-        active: [],
-        questionCourses: questionCoursesWithCounts,
-        archived: [],
-        courses: questionCoursesWithCounts,
-      }, { headers: NO_CACHE });
-    }
-
-    const sessionIds = allSessions.map((s) => s.id);
-
-    // 3. 非削除プロンプト（sortOrder ASC）
-    const allPrompts = await db
-      .select({
-        id: prompts.id,
-        sessionId: prompts.sessionId,
-        content: prompts.content,
-        sortOrder: prompts.sortOrder,
-      })
-      .from(prompts)
-      .where(and(eq(prompts.isDeleted, false), inArray(prompts.sessionId, sessionIds)))
-      .orderBy(asc(prompts.sortOrder));
-
-    // セッション別にグループ化
-    const promptsBySession = new Map<number, typeof allPrompts>();
-    allPrompts.forEach((p) => {
-      if (!promptsBySession.has(p.sessionId)) promptsBySession.set(p.sessionId, []);
-      promptsBySession.get(p.sessionId)!.push(p);
-    });
-
-    // ── 実施中ディスカッション
-    //    discussionOpen=true のセッション（プロンプト0件でも表示: 教員が準備中の場合がある）
-    const active = allSessions
-      .filter((s) => s.discussionOpen)
-      .map((s) => {
-        const sPrompts = promptsBySession.get(s.id) ?? [];
-        return {
+    return NextResponse.json(
+      {
+        active: activeSessions.map((s) => ({
           sessionId: s.id,
           sessionTitle: s.title,
           courseId: s.courseId,
-          courseName: courseMap.get(s.courseId) ?? "",
-          promptCount: sPrompts.length,
-          firstPromptPreview: sPrompts[0]?.content.slice(0, 60) ?? "",
-        };
-      });
-
-    // ── アーカイブ
-    //    discussionOpen=false（回答締切）のセッション
-    //    プロンプト0件でも含める: 公開中セッションは必ず学生に見える
-    //    授業ごとにグループ化（sortOrder ASC 順は allSessions 取得時に保証済み）
-    type ArchiveCourse = {
-      courseId: number;
-      courseName: string;
-      sessions: Array<{
-        sessionId: number;
-        sessionTitle: string;
-        sortOrder: number;
-        promptCount: number;
-      }>;
-    };
-    const archivedMap = new Map<number, ArchiveCourse>();
-
-    allSessions
-      .filter((s) => !s.discussionOpen)
-      .forEach((s) => {
-        const sPrompts = promptsBySession.get(s.id) ?? [];
-
-        if (!archivedMap.has(s.courseId)) {
-          archivedMap.set(s.courseId, {
-            courseId: s.courseId,
-            courseName: courseMap.get(s.courseId) ?? "",
-            sessions: [],
-          });
-        }
-        archivedMap.get(s.courseId)!.sessions.push({
-          sessionId: s.id,
-          sessionTitle: s.title,
-          sortOrder: s.sortOrder,
-          promptCount: sPrompts.length,
-        });
-      });
-
-    const archived = Array.from(archivedMap.values());
-
-    return NextResponse.json({
-      active,
-      questionCourses: questionCoursesWithCounts,
-      archived,
-      courses: questionCoursesWithCounts,
-    }, { headers: NO_CACHE });
+          courseName: courseName.get(s.courseId) ?? "",
+          promptCount: promptCount.get(s.id) ?? 0,
+          answeredCount: answered.get(s.id) ?? 0,
+        })),
+        courses: visibleCourses.map((c) => ({
+          ...c,
+          pendingCount: qMap.get(c.id)?.pending ?? 0,
+          answeredCount: qMap.get(c.id)?.answered ?? 0,
+          sessionCount: sessionCount.get(c.id) ?? 0,
+        })),
+      },
+      { headers: NO_CACHE }
+    );
   } catch (e) {
     console.error("[GET /api/discussions]", e);
-    return NextResponse.json({ error: "Internal server error" }, { status: 500, headers: NO_CACHE });
+    return NextResponse.json({ ...empty, error: "読み込みに失敗しました" }, { status: 500, headers: NO_CACHE });
   }
 }

@@ -1,3 +1,4 @@
+import { ensureSchema } from "@/db/ensure-schema";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { questions, replies, likes } from "@/db/schema";
@@ -8,6 +9,7 @@ export async function GET(
   req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  await ensureSchema();
   const { id } = await params;
   try {
     await requireTeacher();

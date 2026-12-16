@@ -1,390 +1,158 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { Suspense, useCallback, useState } from "react";
+import Link from "next/link";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { ChevronRight, Users, CircleCheck } from "lucide-react";
 import { getClientId } from "@/lib/client-id";
-import { StatusBadge } from "@/components/StatusBadge";
-import { LikeButton } from "@/components/LikeButton";
-
-interface Reply {
-  id: number;
-  content: string;
-  createdAt: string;
-}
-
-interface QuestionItem {
-  id: number;
-  content: string;
-  authorName: string | null;
-  status: string;
-  likeCount: number;
-  likedByClient: boolean;
-  isOwner: boolean;
-  createdAt: string;
-  sessionTitle: string | null;
-  replies: Reply[];
-}
+import { usePolling } from "@/lib/hooks";
+import { PageHeader, Tabs, CardSkeleton, EmptyState, ErrorState, Chip, cx, api } from "@/components/ui";
+import { QuestionBoard } from "@/components/QuestionBoard";
 
 interface CourseInfo {
   id: number;
   name: string;
   questionsOpen: boolean;
+  academicYear: number | null;
 }
-
-const POLL_INTERVAL = 5000;
+interface SessionItem {
+  id: number;
+  title: string;
+  discussionOpen: boolean;
+  promptCount: number;
+  answeredCount: number;
+}
+type Tab = "gw" | "questions";
 
 function CoursePageInner() {
   const { courseId } = useParams<{ courseId: string }>();
   const router = useRouter();
-
+  const sp = useSearchParams();
+  const tab: Tab = sp.get("tab") === "questions" ? "questions" : "gw";
   const [course, setCourse] = useState<CourseInfo | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [notFound, setNotFound] = useState(false);
-  const [serverError, setServerError] = useState("");
+  const [sessions, setSessions] = useState<SessionItem[] | null>(null);
+  const [error, setError] = useState("");
 
-  const [questions, setQuestions] = useState<QuestionItem[]>([]);
-  const [sort, setSort] = useState<"time" | "likes">("time");
-  const [content, setContent] = useState("");
-  const [authorName, setAuthorName] = useState("");
-  const [anonymous, setAnonymous] = useState(true);
-  const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState("");
-  const [questionsOpen, setQuestionsOpen] = useState(true);
-  const abortRef = useRef<AbortController | null>(null);
-
-  // === トースト通知 ===
-  const [toast, setToast] = useState("");
-  const showToast = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(""), 2500);
-  };
-
-  // 授業情報取得
-  useEffect(() => {
-    fetch(`/api/courses/public?q=`, { cache: "no-store" })
-      .then((r) => r.ok ? r.json() : [])
-      .then((list: CourseInfo[]) => {
-        const found = list.find((c) => c.id === parseInt(courseId));
-        if (found) {
-          setCourse(found);
-          setQuestionsOpen(found.questionsOpen);
-        } else {
-          setNotFound(true);
-        }
-      })
-      .catch(() => setServerError("授業情報の取得に失敗しました"));
+  const load = useCallback(async () => {
+    const r = await api<{ course: CourseInfo; sessions: SessionItem[] }>(
+      `/api/courses/${courseId}/sessions?clientId=${encodeURIComponent(getClientId())}`
+    );
+    if (r.ok) {
+      setCourse(r.data.course);
+      setSessions(r.data.sessions ?? []);
+      setError("");
+    } else if (r.status === 404) setError("この授業は公開されていません");
+    else setError(r.error ?? "読み込みに失敗しました");
   }, [courseId]);
+  usePolling(load, 10_000);
 
-  // 質問取得
-  const fetchQuestions = useCallback(async () => {
-    abortRef.current?.abort();
-    abortRef.current = new AbortController();
-    const clientId = getClientId();
-    try {
-      const res = await fetch(
-        `/api/courses/${courseId}/questions?sort=${sort}&clientId=${clientId}`,
-        { signal: abortRef.current.signal, cache: "no-store" }
-      );
-      if (res.ok) {
-        const data = await res.json();
-        setQuestions(Array.isArray(data) ? data : []);
-        setLoading(false);
-      } else if (res.status === 404) {
-        setNotFound(true);
-        setLoading(false);
-      } else {
-        setServerError("質問の取得に失敗しました");
-        setLoading(false);
-      }
-    } catch {
-      // AbortError
-    }
-  }, [courseId, sort]);
+  const setTab = (t: Tab) => router.replace(`/courses/${courseId}?tab=${t === "questions" ? "questions" : "gw"}`, { scroll: false });
 
-  // データ取得 + ポーリング
-  useEffect(() => {
-    setLoading(true);
-    fetchQuestions();
-    const timer = setInterval(fetchQuestions, POLL_INTERVAL);
-    return () => {
-      clearInterval(timer);
-      abortRef.current?.abort();
-    };
-  }, [fetchQuestions]);
-
-  // タブ復帰時に再取得
-  useEffect(() => {
-    const handleVisible = () => {
-      if (document.visibilityState === "visible") fetchQuestions();
-    };
-    const handlePageshow = (e: PageTransitionEvent) => {
-      if (e.persisted) fetchQuestions();
-    };
-    document.addEventListener("visibilitychange", handleVisible);
-    window.addEventListener("pageshow", handlePageshow as EventListener);
-    return () => {
-      document.removeEventListener("visibilitychange", handleVisible);
-      window.removeEventListener("pageshow", handlePageshow as EventListener);
-    };
-  }, [fetchQuestions]);
-
-  // 質問取り消し（自分の pending 質問のみ）
-  const handleDeleteQuestion = async (questionId: number) => {
-    if (!confirm("この質問を取り消しますか？")) return;
-    const clientId = getClientId();
-    const res = await fetch(`/api/questions/${questionId}?clientId=${encodeURIComponent(clientId)}`, {
-      method: "DELETE",
-    });
-    if (res.ok) {
-      setQuestions((prev) => prev.filter((q) => q.id !== questionId));
-    }
-  };
-
-  // 質問投稿
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!content.trim()) return;
-    setSubmitting(true);
-    setSubmitError("");
-    const clientId = getClientId();
-    try {
-      const res = await fetch(`/api/courses/${courseId}/questions`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          content: content.trim(),
-          authorName: anonymous ? null : authorName.trim() || null,
-          clientId,
-        }),
-      });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        setSubmitError(data.error ?? "投稿に失敗しました");
-        return;
-      }
-      setContent("");
-      showToast("✓ 質問を送信しました");
-      await fetchQuestions();
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  if (notFound) {
-    return (
-      <main className="min-h-screen flex items-center justify-center">
-        <div className="text-center">
-          <p className="text-gray-500">授業が見つかりません</p>
-          <a href="/" className="text-indigo-500 underline mt-2 block">トップに戻る</a>
-        </div>
-      </main>
-    );
-  }
-
-  if (serverError) {
-    return (
-      <main className="min-h-screen flex items-center justify-center px-4">
-        <div className="text-center">
-          <p className="text-red-500">{serverError}</p>
-          <button
-            onClick={() => window.location.reload()}
-            className="mt-3 text-sm px-4 py-2 bg-gray-800 text-white rounded-lg"
-          >
-            再読み込み
-          </button>
-          <a href="/" className="text-indigo-500 underline mt-3 block text-sm">トップに戻る</a>
-        </div>
-      </main>
-    );
-  }
+  const open = (sessions ?? []).filter((s) => s.discussionOpen);
+  const closed = (sessions ?? []).filter((s) => !s.discussionOpen);
 
   return (
-    <main className="min-h-screen bg-gray-50">
-      <header className="bg-white border-b sticky top-0 z-10">
-        <div className="max-w-2xl mx-auto px-4 py-3">
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => router.push("/")}
-              className="text-xs text-gray-400 hover:text-gray-600 py-1 pr-2"
-            >
-              ←
-            </button>
-            <h1 className="font-bold text-gray-800 text-sm truncate">
-              {course?.name ?? "読み込み中..."}
-            </h1>
+    <main className="min-h-screen">
+      <PageHeader back="/" backLabel="ホーム" title={course?.name ?? (error ? "授業" : "読み込み中…")}>
+        <Tabs
+          className="mt-1"
+          value={tab}
+          onChange={setTab}
+          items={[
+            { value: "gw", label: "グループワーク" },
+            { value: "questions", label: "質問" },
+          ]}
+        />
+      </PageHeader>
+
+      <div className="mx-auto max-w-2xl px-4 py-5">
+        {error ? (
+          <ErrorState message={error} onRetry={error.includes("公開") ? undefined : load} />
+        ) : !course || !sessions ? (
+          <CardSkeleton rows={3} />
+        ) : tab === "questions" ? (
+          <QuestionBoard courseId={course.id} questionsOpen={course.questionsOpen} />
+        ) : sessions.length === 0 ? (
+          <div className="card">
+            <EmptyState icon={<Users size={24} />} title="まだGWはありません" body="先生がGWを公開すると、ここに表示されます。" />
           </div>
-        </div>
-      </header>
-
-      <div className="max-w-2xl mx-auto px-4 py-4 space-y-4">
-        {loading ? (
-          <div className="text-center text-gray-400 py-16 text-sm">読み込み中...</div>
         ) : (
-          <>
-            {questionsOpen ? (
-              <div className="bg-white rounded-lg shadow-sm border p-4">
-                <h2 className="font-semibold text-gray-700 mb-3 text-sm">質問を投稿する</h2>
-                <form onSubmit={handleSubmit} className="space-y-3">
-                  <textarea
-                    value={content}
-                    onChange={(e) => setContent(e.target.value)}
-                    placeholder="質問を入力してください..."
-                    rows={4}
-                    className="w-full border border-gray-300 rounded-lg px-4 py-3 text-sm resize-none focus:outline-none focus:ring-2 focus:ring-indigo-200 focus:border-indigo-500"
-                    maxLength={500}
-                  />
-                  <div className="flex items-center gap-3 flex-wrap">
-                    <label className="flex items-center gap-1.5 text-sm text-gray-600 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={anonymous}
-                        onChange={(e) => setAnonymous(e.target.checked)}
-                        className="rounded"
-                      />
-                      匿名で投稿
-                    </label>
-                    {!anonymous && (
-                      <input
-                        type="text"
-                        value={authorName}
-                        onChange={(e) => setAuthorName(e.target.value)}
-                        placeholder="名前（任意）"
-                        className="flex-1 min-w-0 border border-gray-300 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-200 focus:border-indigo-500"
-                        maxLength={50}
-                      />
-                    )}
-                  </div>
-                  {submitError && <p className="text-red-500 text-xs">{submitError}</p>}
-                  <button
-                    type="submit"
-                    disabled={submitting || !content.trim()}
-                    className="w-full bg-indigo-600 text-white py-2.5 rounded-lg font-semibold text-sm hover:bg-indigo-700 disabled:opacity-50 transition-colors"
-                  >
-                    {submitting ? "投稿中..." : "質問を送信"}
-                  </button>
-                </form>
-              </div>
-            ) : (
-              <div className="bg-gray-50 rounded-lg border border-gray-200 px-4 py-3 text-sm text-gray-500 text-center">
-                この授業の質問受付は締め切られています
-              </div>
+          <div className="space-y-7">
+            {open.length > 0 && (
+              <section>
+                <h2 className="section-title mb-3">回答受付中</h2>
+                <ul className="space-y-3">
+                  {open.map((s) => (
+                    <SessionRow key={s.id} s={s} courseId={course.id} />
+                  ))}
+                </ul>
+              </section>
             )}
-
-            <div className="flex items-center justify-between">
-              <span className="text-sm text-gray-500">{questions.length} 件の質問</span>
-              <div className="flex gap-1">
-                {(["time", "likes"] as const).map((s) => (
-                  <button
-                    key={s}
-                    onClick={() => setSort(s)}
-                    className={`text-xs px-3 py-1.5 rounded-lg transition-colors ${
-                      sort === s
-                        ? "bg-indigo-600 text-white"
-                        : "bg-white text-gray-600 border border-gray-200 hover:bg-gray-50"
-                    }`}
-                  >
-                    {s === "time" ? "新着順" : "いいね順"}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {questions.length === 0 ? (
-              <div className="text-center text-gray-400 py-12 text-sm">
-                まだ質問はありません。気になることがあれば投稿してみましょう
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {questions.map((q) => (
-                  <QuestionCard
-                    key={q.id}
-                    question={q}
-                    onDelete={q.isOwner && q.status === "pending" ? () => handleDeleteQuestion(q.id) : undefined}
-                  />
-                ))}
-              </div>
+            {closed.length > 0 && (
+              <section>
+                <h2 className="section-title mb-1">終わったGW</h2>
+                <p className="mb-3 text-[13px] text-slate-500">みんなの回答と自分の回答を見比べられます</p>
+                <ul className="card divide-y divide-slate-100 overflow-hidden">
+                  {closed.map((s) => (
+                    <SessionRow key={s.id} s={s} courseId={course.id} compact />
+                  ))}
+                </ul>
+              </section>
             )}
-          </>
+          </div>
         )}
-
-        <div className="h-6" />
       </div>
-
-      {toast && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 bg-gray-800/90 text-white text-sm rounded-full shadow-lg pointer-events-none whitespace-nowrap">
-          {toast}
-        </div>
-      )}
     </main>
   );
 }
 
-function QuestionCard({ question, onDelete }: { question: QuestionItem; onDelete?: () => void }) {
-  const [showReplies, setShowReplies] = useState(true);
-  const dt = new Date(question.createdAt).toLocaleTimeString("ja-JP", {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-
+function SessionRow({ s, compact }: { s: SessionItem; courseId: number; compact?: boolean }) {
+  const done = s.promptCount > 0 && s.answeredCount >= s.promptCount;
+  if (compact) {
+    return (
+      <li>
+        <Link href={`/session/${s.id}`} className="flex items-center gap-3 px-4 py-3.5 hover:bg-slate-50 active:bg-slate-100">
+          <div className="min-w-0 flex-1">
+            <p className="truncate font-medium text-slate-900">{s.title}</p>
+            <p className="text-[13px] text-slate-500">
+              {s.promptCount}問 · 自分の回答 {s.answeredCount}問
+            </p>
+          </div>
+          <span className="shrink-0 text-[13px] font-medium text-brand-600">見返す</span>
+          <ChevronRight size={18} className="shrink-0 text-slate-300" />
+        </Link>
+      </li>
+    );
+  }
   return (
-    <div className="bg-white rounded-lg shadow-sm border p-4 space-y-2">
-      {question.sessionTitle && (
-        <span className="inline-block text-xs bg-gray-100 text-gray-500 rounded px-2 py-0.5">
-          {question.sessionTitle}
-        </span>
-      )}
-      <div className="flex items-start justify-between gap-2">
-        <p className="text-sm text-gray-800 leading-relaxed flex-1">{question.content}</p>
-        <StatusBadge status={question.status} />
-      </div>
-      <div className="flex items-center justify-between text-xs text-gray-400">
-        <span>{question.authorName ?? "匿名"} · {dt}</span>
-        <div className="flex items-center gap-2">
-          {onDelete && (
-            <button
-              onClick={onDelete}
-              className="text-xs text-red-400 hover:text-red-600 transition-colors"
-            >
-              取り消す
-            </button>
-          )}
-          <LikeButton
-            questionId={question.id}
-            likeCount={question.likeCount}
-            likedByClient={question.likedByClient}
-          />
+    <li>
+      <Link href={`/session/${s.id}`} className="card block p-4 transition-shadow hover:shadow-lift">
+        <div className="flex items-start justify-between gap-2">
+          <p className="text-[17px] font-bold leading-snug text-slate-900">{s.title}</p>
+          <Chip tone="success" dot>
+            受付中
+          </Chip>
         </div>
-      </div>
-      {question.replies.length > 0 && (
-        <div className="mt-2 border-t pt-2">
-          <button
-            onClick={() => setShowReplies((v) => !v)}
-            className="text-xs text-indigo-500 mb-1"
-          >
-            {showReplies ? "返信を隠す" : `返信を見る (${question.replies.length})`}
-          </button>
-          {showReplies &&
-            question.replies.map((r) => (
-              <div key={r.id} className="bg-indigo-50 rounded-lg px-3 py-2 text-xs text-indigo-800 mt-1">
-                <span className="font-medium text-indigo-600 mr-1">教員:</span>
-                {r.content}
-              </div>
-            ))}
+        <div className="mt-3 flex items-center gap-3">
+          <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-100">
+            <div
+              className={cx("h-full rounded-full", done ? "bg-emerald-500" : "bg-brand-500")}
+              style={{ width: `${s.promptCount ? Math.round((s.answeredCount / s.promptCount) * 100) : 0}%` }}
+            />
+          </div>
+          <span className="flex items-center gap-1 text-[13px] text-slate-500">
+            {done && <CircleCheck size={14} className="text-emerald-600" />}
+            {s.answeredCount} / {s.promptCount} 問
+          </span>
         </div>
-      )}
-    </div>
+      </Link>
+    </li>
   );
 }
 
-export default function CourseSessionsPage() {
+export default function Page() {
   return (
-    <Suspense
-      fallback={
-        <div className="min-h-screen bg-gray-50 flex items-center justify-center">
-          <p className="text-gray-400 text-sm">読み込み中...</p>
-        </div>
-      }
-    >
+    <Suspense fallback={<div className="mx-auto max-w-2xl px-4 py-6"><CardSkeleton /></div>}>
       <CoursePageInner />
     </Suspense>
   );

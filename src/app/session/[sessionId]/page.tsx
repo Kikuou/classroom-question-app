@@ -1,485 +1,522 @@
 "use client";
 
-import { useEffect, useState, useRef, useCallback } from "react";
-import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { useParams, useSearchParams } from "next/navigation";
+import { Check, ChevronLeft, ChevronRight, CloudCheck, Info, PartyPopper, Users, Eye, ChevronDown } from "lucide-react";
 import { getClientId } from "@/lib/client-id";
-
-interface PromptItem {
-  id: number;
-  content: string;
-  responseCount: number;
-  myAnswer: string | null;
-}
-
-interface PromptResponseItem {
-  id: number;
-  answer: string;
-}
-
-interface OverviewItem extends PromptItem {
-  responses: PromptResponseItem[];
-}
+import { usePolling, loadLocal, saveLocal } from "@/lib/hooks";
+import { PageHeader, Chip, CardSkeleton, ErrorState, EmptyState, cx, toast, api, Spinner } from "@/components/ui";
 
 interface SessionInfo {
   id: number;
   title: string;
-  isOpen: boolean;
   discussionOpen: boolean;
   courseName: string;
   courseId: number;
   promptDescription: string | null;
 }
+interface PromptItem {
+  id: number;
+  content: string;
+  responseCount: number;
+  myAnswer: string | null;
+  myGroupLabel: string | null;
+}
+interface ResultResponse {
+  id: number;
+  answer: string;
+  groupLabel: string | null;
+  isMine: boolean;
+}
+interface ResultPrompt {
+  id: number;
+  content: string;
+  responses: ResultResponse[];
+}
 
-const POLL_INTERVAL = 5000;
+const MAX_LEN = 1000;
+const draftKey = (promptId: number) => `qapp_draft_${promptId}`;
 
-export default function SessionPage() {
+function SessionPageInner() {
   const { sessionId } = useParams<{ sessionId: string }>();
-  const searchParams = useSearchParams();
-  const isPreview = searchParams.get("preview") === "true";
-  const router = useRouter();
+  const preview = useSearchParams().get("preview") === "true";
   const [session, setSession] = useState<SessionInfo | null>(null);
-  const [notFound, setNotFound] = useState(false);
-  const [serverError, setServerError] = useState("");
+  const [prompts, setPrompts] = useState<PromptItem[] | null>(null);
+  const [error, setError] = useState("");
 
-  // === ディスカッション問題タブ state ===
-  const [promptList, setPromptList] = useState<PromptItem[]>([]);
-  const [answerInputs, setAnswerInputs] = useState<Record<number, string>>({});
-  const [submittingPromptId, setSubmittingPromptId] = useState<number | null>(null);
-  const [submitErrors, setSubmitErrors] = useState<Record<number, string>>({});
-  // このセッション中に送信成功したプロンプトIDを記録（APIのmyAnswerが遅延しても即反映）
-  const [answeredPromptIds, setAnsweredPromptIds] = useState<Set<number>>(new Set());
-  const [viewingResults, setViewingResults] = useState<number | null>(null);
-  const [resultResponses, setResultResponses] = useState<PromptResponseItem[]>([]);
-  // 全問回答一覧
-  const [showOverview, setShowOverview] = useState(false);
-  const [overviewData, setOverviewData] = useState<OverviewItem[]>([]);
-  const [overviewLoading, setOverviewLoading] = useState(false);
+  const loadSession = useCallback(async () => {
+    const r = await api<SessionInfo>(`/api/sessions/${sessionId}`);
+    if (r.ok) {
+      setSession(r.data);
+      setError("");
+    } else if (r.status === 404) setError("この回は見つからないか、非公開になっています");
+    else if (!session) setError(r.error ?? "読み込みに失敗しました");
+  }, [sessionId, session]);
 
-  // === トースト通知 ===
-  const [toast, setToast] = useState("");
-  const showToast = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(""), 2500);
-  };
-
-  // === IME対応: ユーザーが手入力中のPromptIDを追跡 ===
-  const userEditedRef = useRef<Set<number>>(new Set());
-  const isComposingRef = useRef(false);
-
-  // === セッション情報取得 ===
-  useEffect(() => {
-    fetch(`/api/sessions/${sessionId}`)
-      .then(async (r) => {
-        if (r.status === 404) { setNotFound(true); return null; }
-        if (!r.ok) {
-          const data = await r.json().catch(() => ({}));
-          setServerError(data.error ?? "読み込みエラーが発生しました。しばらく待ってから再読み込みしてください。");
-          return null;
-        }
-        return r.json();
-      })
-      .then((data) => data && setSession(data))
-      .catch(() => setServerError("通信エラーが発生しました"));
+  const loadPrompts = useCallback(async () => {
+    const r = await api<PromptItem[]>(`/api/sessions/${sessionId}/prompts?clientId=${encodeURIComponent(getClientId())}`);
+    if (r.ok && Array.isArray(r.data)) setPrompts(r.data);
   }, [sessionId]);
 
-  // === プロンプト取得 ===
-  const fetchPrompts = useCallback(async () => {
-    const clientId = getClientId();
-    const res = await fetch(
-      `/api/sessions/${sessionId}/prompts?clientId=${clientId}`
-    );
-    if (res.ok) {
-      const data: PromptItem[] = await res.json();
-      setPromptList(data);
-      setAnswerInputs((prev) => {
-        const next = { ...prev };
-        data.forEach((p) => {
-          if (p.myAnswer && !userEditedRef.current.has(p.id)) {
-            next[p.id] = p.myAnswer;
-          }
-        });
-        return next;
-      });
-    }
-  }, [sessionId]);
+  usePolling(loadSession, 8000);
+  usePolling(loadPrompts, 5000);
 
-  // === ポーリング（ディスカッションのみ） ===
-  useEffect(() => {
-    fetchPrompts();
-    const timer = setInterval(fetchPrompts, POLL_INTERVAL);
-    return () => clearInterval(timer);
-  }, [fetchPrompts]);
-
-  // === ディスカッション回答送信 ===
-  const submitAnswer = async (promptId: number) => {
-    if (isComposingRef.current) return;
-    const answer = answerInputs[promptId]?.trim();
-    if (!answer) return;
-    setSubmittingPromptId(promptId);
-    setSubmitErrors((prev) => ({ ...prev, [promptId]: "" }));
-    const clientId = getClientId();
-    try {
-      const res = await fetch(`/api/prompts/${promptId}/responses`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ answer, clientId }),
-      });
-      if (res.ok) {
-        userEditedRef.current.delete(promptId);
-        setAnsweredPromptIds((prev) => { const next = new Set(prev); next.add(promptId); return next; });
-        showToast("✓ 回答を保存しました");
-        await fetchPrompts();
-      } else {
-        const data = await res.json().catch(() => ({}));
-        setSubmitErrors((prev) => ({
-          ...prev,
-          [promptId]: data.error ?? "送信に失敗しました",
-        }));
-      }
-    } catch {
-      setSubmitErrors((prev) => ({
-        ...prev,
-        [promptId]: "通信エラーが発生しました",
-      }));
-    } finally {
-      setSubmittingPromptId(null);
-    }
-  };
-
-  // === 1問の結果表示 ===
-  const viewResults = async (promptId: number) => {
-    if (viewingResults === promptId) {
-      setViewingResults(null);
-      return;
-    }
-    const res = await fetch(`/api/prompts/${promptId}/responses`);
-    if (res.ok) {
-      setResultResponses(await res.json());
-      setViewingResults(promptId);
-    }
-  };
-
-  // === 全問回答一覧（締切後のみ呼ばれる） ===
-  const loadOverview = async () => {
-    setOverviewLoading(true);
-    try {
-      const results = await Promise.all(
-        promptList.map(async (p) => {
-          const res = await fetch(`/api/prompts/${p.id}/responses`);
-          const responses: PromptResponseItem[] = res.ok ? await res.json() : [];
-          return { ...p, responses };
-        })
-      );
-      setOverviewData(results);
-      setShowOverview(true);
-    } finally {
-      setOverviewLoading(false);
-    }
-  };
-
-  if (serverError) {
+  if (error) {
     return (
-      <main className="min-h-screen flex items-center justify-center px-4">
-        <div className="text-center max-w-sm">
-          <p className="text-red-500 font-medium">読み込みエラー</p>
-          <p className="text-gray-500 text-sm mt-2">{serverError}</p>
-          <button
-            onClick={() => window.location.reload()}
-            className="mt-4 text-sm px-4 py-2 bg-gray-800 text-white rounded-lg hover:bg-gray-900"
-          >
-            再読み込み
-          </button>
-          <a href="/" className="text-indigo-500 underline mt-3 block text-sm">トップに戻る</a>
-        </div>
-      </main>
-    );
-  }
-
-  if (notFound) {
-    return (
-      <main className="min-h-screen flex items-center justify-center">
-        <div className="text-center">
-          <p className="text-gray-500">セッションが見つかりません</p>
-          <p className="text-gray-400 text-xs mt-1">このセッションは削除されたか非公開になっています</p>
-          {/* window.location.href でトップページを強制再読み込み
-              → Next.js Router Cache をバイパスし、必ず最新データを取得 */}
-          <button
-            onClick={() => { window.location.href = "/"; }}
-            className="text-indigo-500 underline mt-3 block text-sm mx-auto"
-          >
-            ← トップに戻る
-          </button>
+      <main className="mx-auto max-w-2xl px-4 py-10">
+        <ErrorState message={error} />
+        <div className="mt-4 text-center">
+          <a href="/" className="text-sm text-brand-600 underline">ホームに戻る</a>
         </div>
       </main>
     );
   }
 
   return (
-    <main className="min-h-screen bg-gray-50">
-      {/* 全問回答一覧オーバーレイ */}
-      {showOverview && (
-        <div className="fixed inset-0 z-50 bg-black/60 flex flex-col">
-          <div className="flex-1 overflow-y-auto bg-gray-50">
-            <div className="max-w-2xl mx-auto px-4 py-4">
-              <div className="flex items-center justify-between mb-4">
-                <h2 className="font-bold text-gray-800">全問の回答一覧</h2>
-                <button
-                  onClick={() => setShowOverview(false)}
-                  className="text-sm px-4 py-2 bg-gray-800 text-white rounded-lg"
-                >
-                  閉じる
-                </button>
-              </div>
-              {overviewData.length === 0 ? (
-                <p className="text-center text-gray-400 py-12 text-sm">まだ回答はありません</p>
-              ) : (
-                <div className="space-y-6">
-                  {overviewData.map((p, qi) => (
-                    <div key={p.id} className="bg-white rounded-lg shadow-sm border p-4 space-y-3">
-                      <p className="text-xs text-gray-400 font-medium">Q{qi + 1}</p>
-                      <p className="text-sm font-medium text-gray-800 leading-relaxed">{p.content}</p>
-                      <div className="border-t pt-3">
-                        {p.responses.length === 0 ? (
-                          <p className="text-xs text-gray-400">まだ回答がありません</p>
-                        ) : (
-                          <div className="space-y-1.5">
-                            {p.responses.map((r) => (
-                              <div key={r.id} className="bg-indigo-50 rounded-lg px-3 py-2 text-sm text-indigo-800">
-                                {r.answer}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
+    <main className="min-h-screen">
+      {preview && (
+        <div className="sticky top-0 z-30 flex items-center justify-center gap-1.5 bg-amber-400 px-4 py-1.5 text-[13px] font-medium text-amber-950">
+          <Eye size={15} /> 学生からの見え方（プレビュー）— 回答は送信できません
         </div>
       )}
-
-      {/* プレビューモードバナー */}
-      {isPreview && (
-        <div className="sticky top-0 z-20 bg-amber-400 text-amber-900 text-xs font-medium text-center py-1.5 px-4">
-          👁 プレビューモード — 教員による表示確認用です。回答の送信は無効化されています。
-        </div>
-      )}
-
-      <header className="bg-white border-b sticky top-0 z-10 px-4 py-3">
-        <div className="max-w-2xl mx-auto">
-          {/* 戻るボタン */}
-          {!isPreview && (
-            <button
-              onClick={() =>
-                session?.courseId
-                  ? router.push(`/courses/${session.courseId}?tab=sessions`)
-                  : router.push("/")
-              }
-              className="flex items-center gap-1 text-xs text-gray-400 hover:text-gray-600 mb-1.5 -ml-1 px-1 py-0.5"
-            >
-              ← {session?.courseName ?? "授業"}に戻る
-            </button>
-          )}
-          {isPreview && (
-            <p className="text-xs text-amber-700 font-medium mb-1.5">
-              ← 学生からの見え方（プレビュー）
-            </p>
-          )}
-
-          <div className="flex items-start justify-between gap-2">
-            <h1 className="font-bold text-gray-800 text-sm leading-tight flex-1">
-              {session?.title ?? "読み込み中..."}
-            </h1>
-            <span
-              className={`text-xs font-medium px-2 py-0.5 rounded-full shrink-0 ${
-                session?.discussionOpen
-                  ? "bg-orange-100 text-orange-700"
-                  : "bg-gray-100 text-gray-400"
-              }`}
-            >
-              回答 {session?.discussionOpen ? "受付中" : "締切済"}
-            </span>
+      {!session || !prompts ? (
+        <>
+          <PageHeader title="読み込み中…" />
+          <div className="mx-auto max-w-2xl px-4 py-5">
+            <CardSkeleton rows={2} />
           </div>
-        </div>
-      </header>
-
-      <div className="max-w-2xl mx-auto px-4 py-4 space-y-4">
-        {/* 全体説明 */}
-        {session?.promptDescription && (
-          <div className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-3">
-            <p className="text-xs font-semibold text-amber-700 mb-1">説明</p>
-            <p className="text-sm text-amber-900 whitespace-pre-wrap leading-relaxed">
-              {session.promptDescription}
-            </p>
-          </div>
-        )}
-
-        {/* 締切後: 学習促進メッセージ＋全問回答一覧ボタン */}
-        {!session?.discussionOpen && promptList.length > 0 && (
-          <div className="space-y-2">
-            <p className="text-xs text-gray-500 text-center">
-              回答受付が終了しました。みんなの考えと自分の回答を比べてみましょう。
-            </p>
-            <button
-              onClick={loadOverview}
-              disabled={overviewLoading}
-              className="w-full py-2.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-700 text-sm font-medium hover:bg-indigo-100 disabled:opacity-50 transition-colors"
-            >
-              {overviewLoading ? "読み込み中..." : "📋 全問の回答をまとめて見る"}
-            </button>
-          </div>
-        )}
-
-        {/* ディスカッション問題一覧 */}
-        {promptList.length === 0 ? (
-          <div className="text-center text-gray-400 py-12 text-sm">
-            まだ問題が追加されていません
-          </div>
-        ) : (
-          promptList.map((p, qi) => (
-            <div key={p.id} className="bg-white rounded-lg shadow-sm border p-4 space-y-3">
-              <p className="text-xs text-gray-400 font-medium">Q{qi + 1}</p>
-              <p className="text-sm text-gray-800 leading-relaxed font-medium">{p.content}</p>
-
-              {/* 回答フォーム */}
-              {(() => {
-                const canAnswer = !isPreview && (session?.discussionOpen ?? false);
-                // APIのmyAnswerとローカル送信履歴の両方を参照（遅延・失敗時も即反映）
-                const isAnswered = !!p.myAnswer || answeredPromptIds.has(p.id);
-                return (
-                  <div className="space-y-2">
-                    <textarea
-                      value={answerInputs[p.id] ?? ""}
-                      onCompositionStart={() => { isComposingRef.current = true; }}
-                      onCompositionEnd={(e) => {
-                        isComposingRef.current = false;
-                        if (!canAnswer) return;
-                        userEditedRef.current.add(p.id);
-                        setAnswerInputs((prev) => ({
-                          ...prev,
-                          [p.id]: (e.target as HTMLTextAreaElement).value,
-                        }));
-                      }}
-                      onChange={(e) => {
-                        if (!canAnswer) return;
-                        userEditedRef.current.add(p.id);
-                        setAnswerInputs((prev) => ({ ...prev, [p.id]: e.target.value }));
-                      }}
-                      placeholder={
-                        isPreview
-                          ? "（プレビューモード — 回答不可）"
-                          : session?.discussionOpen
-                          ? "あなたの回答を入力..."
-                          : "回答受付は終了しました"
-                      }
-                      rows={3}
-                      disabled={!canAnswer}
-                      className={`w-full border rounded-lg px-4 py-3 text-sm resize-none focus:outline-none transition-colors ${
-                        canAnswer
-                          ? "border-gray-300 focus:ring-2 focus:ring-indigo-200 focus:border-indigo-500 bg-white"
-                          : "border-gray-200 bg-gray-50 text-gray-400 cursor-not-allowed"
-                      }`}
-                      maxLength={500}
-                    />
-                    {canAnswer ? (
-                      <div className="space-y-1.5">
-                        {/* 回答済みのヒント（受付中のみ表示） */}
-                        {isAnswered && (
-                          <div className="flex items-center gap-1.5 text-xs">
-                            <span className="text-green-600 font-medium">✓ 回答済み</span>
-                            <span className="text-gray-400">— 再送信すると上書きされます</span>
-                          </div>
-                        )}
-                        {/* 送信エラー表示 */}
-                        {submitErrors[p.id] && (
-                          <p className="text-xs text-red-500">{submitErrors[p.id]}</p>
-                        )}
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs text-gray-400">
-                            {answerInputs[p.id]?.length ?? 0} / 500
-                          </span>
-                          <button
-                            onClick={() => submitAnswer(p.id)}
-                            disabled={
-                              submittingPromptId === p.id ||
-                              !(answerInputs[p.id]?.trim())
-                            }
-                            className="text-sm px-5 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-50 font-medium"
-                          >
-                            {submittingPromptId === p.id
-                              ? "送信中..."
-                              : isAnswered
-                              ? "回答を更新"
-                              : "回答する"}
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <p className="text-xs text-center py-1">
-                        {isPreview ? (
-                          <span className="text-gray-400">
-                            プレビューモード — 回答送信は無効化されています
-                          </span>
-                        ) : isAnswered ? (
-                          <span className="text-green-600 font-medium">✓ 回答済み（締切済み）</span>
-                        ) : (
-                          <span className="text-gray-400">回答受付は終了しました</span>
-                        )}
-                      </p>
-                    )}
-                  </div>
-                );
-              })()}
-
-              {/* 結果表示（締切後のみ） */}
-              {!session?.discussionOpen ? (
-                <div className="border-t pt-2">
-                  <button
-                    onClick={() => viewResults(p.id)}
-                    className="text-xs text-indigo-500 hover:text-indigo-700"
-                  >
-                    {viewingResults === p.id
-                      ? "結果を閉じる"
-                      : `みんなの回答を見る (${p.responseCount}件)`}
-                  </button>
-                  {viewingResults === p.id && (
-                    <div className="mt-2 space-y-1.5">
-                      {resultResponses.length === 0 ? (
-                        <p className="text-xs text-gray-400">まだ回答がありません</p>
-                      ) : (
-                        resultResponses.map((r) => (
-                          <div
-                            key={r.id}
-                            className="bg-indigo-50 rounded-lg px-3 py-2 text-sm text-indigo-800"
-                          >
-                            {r.answer}
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <p className="text-xs text-gray-400 border-t pt-2">
-                  回答受付中は他者の回答は表示されません
-                </p>
-              )}
-            </div>
-          ))
-        )}
-
-        {/* 下部余白 */}
-        <div className="h-6" />
-      </div>
-
-      {/* トースト通知 */}
-      {toast && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 bg-gray-800/90 text-white text-sm rounded-full shadow-lg pointer-events-none whitespace-nowrap">
-          {toast}
-        </div>
+        </>
+      ) : session.discussionOpen ? (
+        <AnswerView session={session} prompts={prompts} setPrompts={setPrompts} preview={preview} />
+      ) : (
+        <ResultsView session={session} prompts={prompts} />
       )}
     </main>
+  );
+}
+
+// ─── 回答画面（受付中） ─────────────────────────────────
+
+function AnswerView({
+  session,
+  prompts,
+  setPrompts,
+  preview,
+}: {
+  session: SessionInfo;
+  prompts: PromptItem[];
+  setPrompts: React.Dispatch<React.SetStateAction<PromptItem[] | null>>;
+  preview: boolean;
+}) {
+  const groupKey = `qapp_group_${session.courseId}`;
+  const [drafts, setDrafts] = useState<Record<number, string>>({});
+  const [group, setGroup] = useState("");
+  const [index, setIndex] = useState(0);
+  const [sending, setSending] = useState(false);
+  const [finished, setFinished] = useState(false);
+  const [descOpen, setDescOpen] = useState(true);
+  const initialized = useRef<Set<number>>(new Set());
+  const positioned = useRef(false);
+
+  // 下書きの初期値: 端末に保存した下書き → 送信済みの回答 の順
+  useEffect(() => {
+    setDrafts((prev) => {
+      const next = { ...prev };
+      prompts.forEach((p) => {
+        if (initialized.current.has(p.id)) return;
+        initialized.current.add(p.id);
+        next[p.id] = loadLocal(draftKey(p.id)) || p.myAnswer || "";
+      });
+      return next;
+    });
+    if (!positioned.current && prompts.length > 0) {
+      positioned.current = true;
+      const firstOpen = prompts.findIndex((p) => !p.myAnswer);
+      setIndex(firstOpen >= 0 ? firstOpen : 0);
+    }
+  }, [prompts]);
+
+  useEffect(() => {
+    const saved = loadLocal(groupKey) || prompts.find((p) => p.myGroupLabel)?.myGroupLabel || "";
+    setGroup(saved);
+    setDescOpen(loadLocal(`qapp_desc_closed_${session.id}`) !== "1");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groupKey, session.id]);
+
+  const answeredCount = prompts.filter((p) => !!p.myAnswer).length;
+  const total = prompts.length;
+  const pct = total ? Math.round((answeredCount / total) * 100) : 0;
+
+  if (total === 0) {
+    return (
+      <>
+        <Header session={session} />
+        <div className="mx-auto max-w-2xl px-4 py-5">
+          <div className="card">
+            <EmptyState icon={<Spinner size={24} />} title="先生が問題を準備しています" body="このまま待つと、問題が出たら自動で表示されます。" />
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  const i = Math.min(index, total - 1);
+  const p = prompts[i];
+  const draft = drafts[p.id] ?? "";
+  const isAnswered = !!p.myAnswer;
+  const changed = draft.trim() !== (p.myAnswer ?? "").trim();
+  const isLast = i === total - 1;
+
+  const setDraft = (v: string) => {
+    setDrafts((d) => ({ ...d, [p.id]: v }));
+    saveLocal(draftKey(p.id), v);
+  };
+
+  const goNextUnanswered = (justAnsweredId: number) => {
+    const after = prompts.findIndex((q, k) => k > i && !q.myAnswer && q.id !== justAnsweredId);
+    const before = prompts.findIndex((q) => !q.myAnswer && q.id !== justAnsweredId);
+    const target = after >= 0 ? after : before;
+    if (target >= 0) setIndex(target);
+    else setFinished(true);
+  };
+
+  const submit = async () => {
+    if (preview || sending) return;
+    const text = draft.trim();
+    if (!text) {
+      toast("回答を入力してください", "error");
+      return;
+    }
+    if (!changed && isAnswered) {
+      goNextUnanswered(p.id);
+      return;
+    }
+    setSending(true);
+    const r = await api<{ answer: string; groupLabel: string | null }>(`/api/prompts/${p.id}/responses`, {
+      method: "POST",
+      json: { answer: text, clientId: getClientId(), groupLabel: group.trim() || null },
+    });
+    setSending(false);
+    if (r.ok) {
+      saveLocal(draftKey(p.id), "");
+      saveLocal(groupKey, group.trim());
+      setPrompts((prev) => prev?.map((q) => (q.id === p.id ? { ...q, myAnswer: text, myGroupLabel: group.trim() || null } : q)) ?? prev);
+      toast(isAnswered ? "回答を更新しました" : "回答を送信しました");
+      goNextUnanswered(p.id);
+    } else {
+      toast(r.error ?? "送信できませんでした", "error");
+    }
+  };
+
+  const primaryLabel = preview
+    ? "プレビュー中"
+    : isAnswered && !changed
+    ? isLast
+      ? "完了"
+      : "次へ"
+    : isAnswered
+    ? "更新する"
+    : isLast
+    ? "送信する"
+    : "送信して次へ";
+
+  return (
+    <>
+      <Header session={session}>
+        <div className="flex items-center gap-3 pb-3 pt-2">
+          <div className="h-2 flex-1 overflow-hidden rounded-full bg-slate-100">
+            <div className={cx("h-full rounded-full transition-all duration-500", pct === 100 ? "bg-emerald-500" : "bg-brand-500")} style={{ width: `${pct}%` }} />
+          </div>
+          <span className="shrink-0 text-[13px] font-medium text-slate-600">
+            {answeredCount} / {total} 回答済み
+          </span>
+        </div>
+      </Header>
+
+      <div className="mx-auto max-w-2xl space-y-4 px-4 pb-36 pt-4">
+        {session.promptDescription && (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50">
+            <button
+              onClick={() => {
+                setDescOpen((v) => !v);
+                saveLocal(`qapp_desc_closed_${session.id}`, descOpen ? "1" : "");
+              }}
+              className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left"
+            >
+              <span className="flex items-center gap-1.5 text-[14px] font-semibold text-amber-800">
+                <Info size={16} /> 先生からの説明
+              </span>
+              <ChevronDown size={18} className={cx("text-amber-700 transition-transform", descOpen && "rotate-180")} />
+            </button>
+            {descOpen && <p className="whitespace-pre-wrap px-4 pb-4 text-[15px] leading-relaxed text-amber-950">{session.promptDescription}</p>}
+          </div>
+        )}
+
+        {finished ? (
+          <div className="card animate-fade-up p-6 text-center">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-emerald-100 text-emerald-600">
+              <PartyPopper size={28} />
+            </div>
+            <p className="mt-3 text-lg font-bold">全問に回答しました</p>
+            <p className="mt-1 text-sm text-slate-500">締め切られるまでは何度でも書き直せます。締切後に、みんなの回答が見られるようになります。</p>
+            <div className="mt-5 flex flex-col gap-2 sm:flex-row sm:justify-center">
+              <button
+                className="btn btn-secondary"
+                onClick={() => {
+                  setFinished(false);
+                  setIndex(0);
+                }}
+              >
+                回答を見直す
+              </button>
+              <Link href={`/courses/${session.courseId}`} className="btn btn-primary">
+                授業ページへ
+              </Link>
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* 班名 */}
+            <div className="card flex items-center gap-3 px-4 py-2.5">
+              <label htmlFor="group" className="flex shrink-0 items-center gap-1.5 text-[14px] font-medium text-slate-600">
+                <Users size={16} /> 班名
+              </label>
+              <input
+                id="group"
+                value={group}
+                onChange={(e) => setGroup(e.target.value)}
+                onBlur={() => saveLocal(groupKey, group.trim())}
+                maxLength={30}
+                disabled={preview}
+                placeholder="例：3班（任意）"
+                className="min-w-0 flex-1 border-0 bg-transparent py-1.5 text-base outline-none placeholder:text-slate-400"
+              />
+            </div>
+
+            {/* 問題チップ */}
+            <nav className="-mx-4 flex gap-2 overflow-x-auto px-4 pb-1 no-scrollbar" aria-label="問題一覧">
+              {prompts.map((q, k) => {
+                const done = !!q.myAnswer;
+                const active = k === i;
+                return (
+                  <button
+                    key={q.id}
+                    onClick={() => setIndex(k)}
+                    aria-current={active}
+                    className={cx(
+                      "flex shrink-0 items-center gap-1 rounded-full px-3.5 py-1.5 text-sm font-medium transition-colors",
+                      active
+                        ? "bg-brand-600 text-white"
+                        : done
+                        ? "bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200"
+                        : "bg-white text-slate-500 ring-1 ring-inset ring-slate-200"
+                    )}
+                  >
+                    {done && !active && <Check size={14} strokeWidth={3} />}Q{k + 1}
+                  </button>
+                );
+              })}
+            </nav>
+
+            {/* 問題と回答 */}
+            <section key={p.id} className="card animate-fade-up p-5">
+              <div className="flex items-center justify-between">
+                <span className="text-[13px] font-bold text-brand-600">
+                  Q{i + 1} <span className="font-medium text-slate-400">/ {total}</span>
+                </span>
+                {isAnswered && (
+                  <Chip tone="success">
+                    <Check size={12} strokeWidth={3} /> 送信済み
+                  </Chip>
+                )}
+              </div>
+              <p className="mt-2 whitespace-pre-wrap text-[17px] font-medium leading-relaxed text-slate-900">{p.content}</p>
+              <textarea
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                disabled={preview}
+                maxLength={MAX_LEN}
+                rows={6}
+                placeholder={group.trim() ? `${group.trim()}の意見を入力` : "意見を入力"}
+                className="input mt-4 min-h-[150px] resize-y leading-relaxed"
+              />
+              <div className="mt-2 flex items-center justify-between text-[12px] text-slate-500">
+                <span className="flex items-center gap-1">
+                  {changed && draft.trim() ? (
+                    <>
+                      <CloudCheck size={14} /> この端末に下書き保存中（まだ送信していません）
+                    </>
+                  ) : isAnswered ? (
+                    <>
+                      <Check size={14} /> 送信済みの内容です
+                    </>
+                  ) : null}
+                </span>
+                <span>
+                  {draft.length} / {MAX_LEN}
+                </span>
+              </div>
+            </section>
+            <p className="text-center text-[12px] text-slate-400">回答受付中は、ほかの人の回答は表示されません</p>
+          </>
+        )}
+      </div>
+
+      {!finished && (
+        <div className="fixed inset-x-0 bottom-0 z-20 border-t border-slate-200 bg-white/95 backdrop-blur">
+          <div className="mx-auto flex max-w-2xl gap-2 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+            <button className="btn btn-secondary btn-lg px-4" disabled={i === 0} onClick={() => setIndex(i - 1)} aria-label="前の問題">
+              <ChevronLeft size={20} />
+            </button>
+            <button className="btn btn-primary btn-lg flex-1" disabled={preview || sending || (!draft.trim() && !isAnswered)} onClick={submit}>
+              {sending ? <Spinner /> : primaryLabel}
+              {!sending && !preview && primaryLabel.includes("次へ") && <ChevronRight size={20} />}
+            </button>
+            <button className="btn btn-secondary btn-lg px-4" disabled={isLast} onClick={() => setIndex(i + 1)} aria-label="次の問題">
+              <ChevronRight size={20} />
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+function Header({ session, children }: { session: SessionInfo; children?: React.ReactNode }) {
+  return (
+    <PageHeader
+      back={`/courses/${session.courseId}`}
+      backLabel={session.courseName}
+      title={session.title}
+      right={
+        session.discussionOpen ? (
+          <Chip tone="success" dot>
+            受付中
+          </Chip>
+        ) : (
+          <Chip tone="neutral">締切</Chip>
+        )
+      }
+    >
+      {children}
+    </PageHeader>
+  );
+}
+
+// ─── 振り返り画面（締切後） ─────────────────────────────
+
+function ResultsView({ session, prompts }: { session: SessionInfo; prompts: PromptItem[] }) {
+  const [results, setResults] = useState<ResultPrompt[] | null>(null);
+  const [error, setError] = useState("");
+  const [onlyGroup, setOnlyGroup] = useState<string>("");
+
+  const load = useCallback(async () => {
+    const r = await api<{ prompts: ResultPrompt[] }>(`/api/sessions/${session.id}/results?clientId=${encodeURIComponent(getClientId())}`);
+    if (r.ok) setResults(r.data.prompts ?? []);
+    else setError(r.error ?? "回答を読み込めませんでした");
+  }, [session.id]);
+  usePolling(load, 20_000);
+
+  const groups = useMemo(() => {
+    const s = new Set<string>();
+    results?.forEach((p) => p.responses.forEach((r) => r.groupLabel && s.add(r.groupLabel)));
+    return Array.from(s).sort((a, b) => a.localeCompare(b, "ja", { numeric: true }));
+  }, [results]);
+
+  const myCount = prompts.filter((p) => p.myAnswer).length;
+
+  return (
+    <>
+      <Header session={session} />
+      <div className="mx-auto max-w-3xl space-y-5 px-4 pb-16 pt-5">
+        <div className="rounded-2xl bg-slate-100 px-4 py-3 text-[14px] text-slate-600">
+          回答の受付は終了しました。みんなの考えと自分の回答を見比べてみましょう。
+          <span className="ml-1 font-medium text-slate-800">
+            （あなたの回答 {myCount} / {prompts.length} 問）
+          </span>
+        </div>
+
+        {groups.length > 1 && (
+          <div className="-mx-4 flex gap-2 overflow-x-auto px-4 no-scrollbar">
+            {["", ...groups].map((g) => (
+              <button
+                key={g || "all"}
+                onClick={() => setOnlyGroup(g)}
+                className={cx(
+                  "shrink-0 rounded-full px-3.5 py-1.5 text-sm font-medium",
+                  onlyGroup === g ? "bg-slate-900 text-white" : "bg-white text-slate-600 ring-1 ring-inset ring-slate-200"
+                )}
+              >
+                {g || "すべての班"}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {error ? (
+          <ErrorState message={error} onRetry={load} />
+        ) : !results ? (
+          <CardSkeleton rows={2} />
+        ) : results.length === 0 ? (
+          <div className="card">
+            <EmptyState title="この回には問題がありません" />
+          </div>
+        ) : (
+          results.map((p, k) => {
+            const list = p.responses.filter((r) => !r.isMine && (!onlyGroup || r.groupLabel === onlyGroup));
+            const mine = p.responses.find((r) => r.isMine);
+            return (
+              <section key={p.id} className="space-y-3">
+                <div className="card p-5">
+                  <p className="text-[13px] font-bold text-brand-600">Q{k + 1}</p>
+                  <p className="mt-1 whitespace-pre-wrap text-[17px] font-medium leading-relaxed">{p.content}</p>
+                  {mine ? (
+                    <div className="mt-4 rounded-xl border-2 border-brand-200 bg-brand-50/60 px-4 py-3">
+                      <p className="mb-1 text-[12px] font-semibold text-brand-700">あなたの回答{mine.groupLabel ? `（${mine.groupLabel}）` : ""}</p>
+                      <p className="whitespace-pre-wrap text-[15px] leading-relaxed text-slate-900">{mine.answer}</p>
+                    </div>
+                  ) : (
+                    <p className="mt-3 text-[13px] text-slate-400">この問題には回答していません</p>
+                  )}
+                </div>
+                <p className="px-1 text-[13px] font-semibold text-slate-500">{mine ? "ほかの人の回答" : "みんなの回答"}（{list.length}件）</p>
+                {list.length === 0 ? (
+                  <p className="px-1 text-sm text-slate-400">回答はありません</p>
+                ) : (
+                  <div className="columns-1 gap-3 sm:columns-2">
+                    {list.map((r) => (
+                      <div
+                        key={r.id}
+                        className={cx(
+                          "mb-3 break-inside-avoid rounded-2xl border px-4 py-3",
+                          r.isMine ? "border-brand-200 bg-brand-50" : "border-slate-200 bg-white"
+                        )}
+                      >
+                        {(r.groupLabel || r.isMine) && (
+                          <p className="mb-1 flex gap-1.5 text-[12px] font-semibold">
+                            {r.groupLabel && <span className="text-slate-500">{r.groupLabel}</span>}
+                            {r.isMine && <span className="text-brand-600">あなた</span>}
+                          </p>
+                        )}
+                        <p className="whitespace-pre-wrap text-[15px] leading-relaxed text-slate-800">{r.answer}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            );
+          })
+        )}
+      </div>
+    </>
+  );
+}
+
+export default function Page() {
+  return (
+    <Suspense fallback={<div className="mx-auto max-w-2xl px-4 py-6"><CardSkeleton /></div>}>
+      <SessionPageInner />
+    </Suspense>
   );
 }

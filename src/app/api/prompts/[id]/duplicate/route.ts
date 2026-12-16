@@ -40,7 +40,7 @@ export async function POST(
     .values({
       sessionId: src.sessionId,
       content: src.content,
-      sortOrder: (maxRow?.max ?? -1) + 1,
+      sortOrder: Number(maxRow?.max ?? -1) + 1,
       isResultsVisible: false,
     })
     .returning();

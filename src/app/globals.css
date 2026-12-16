@@ -1,3 +1,94 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body {
+    @apply bg-slate-50 text-slate-900 antialiased font-sans;
+    font-size: 16px;
+    line-height: 1.6;
+  }
+  /* iPhone の Safari は 16px 未満の入力欄で自動ズームするため、入力欄は必ず 16px 以上 */
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+  :focus-visible {
+    @apply outline-none ring-2 ring-brand-300 ring-offset-1;
+  }
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 text-[15px] font-medium transition-colors select-none;
+    min-height: 44px;
+  }
+  .btn:disabled {
+    @apply opacity-50 cursor-not-allowed;
+  }
+  .btn-sm {
+    @apply rounded-lg px-3 text-sm;
+    min-height: 36px;
+  }
+  .btn-lg {
+    @apply rounded-2xl px-5 text-base;
+    min-height: 52px;
+  }
+  .btn-primary {
+    @apply bg-brand-600 text-white hover:bg-brand-700 active:bg-brand-800;
+  }
+  .btn-secondary {
+    @apply bg-white text-slate-700 border border-slate-200 hover:bg-slate-50 active:bg-slate-100;
+  }
+  .btn-ghost {
+    @apply text-slate-600 hover:bg-slate-100 active:bg-slate-200;
+  }
+  .btn-danger {
+    @apply bg-rose-600 text-white hover:bg-rose-700;
+  }
+  .btn-danger-ghost {
+    @apply text-rose-600 hover:bg-rose-50;
+  }
+  .icon-btn {
+    @apply inline-flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition-colors;
+    min-width: 40px;
+    min-height: 40px;
+  }
+  .card {
+    @apply bg-white rounded-2xl border border-slate-200/80 shadow-card;
+  }
+  .input {
+    @apply block w-full rounded-xl border border-slate-300 bg-white px-4 py-3 text-base text-slate-900 placeholder:text-slate-400 transition-shadow;
+  }
+  .input:focus {
+    @apply border-brand-500 ring-4 ring-brand-100 outline-none;
+  }
+  .input:disabled {
+    @apply bg-slate-50 text-slate-400;
+  }
+  .label {
+    @apply block text-sm font-medium text-slate-700 mb-1.5;
+  }
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium whitespace-nowrap;
+  }
+  .skeleton {
+    @apply animate-pulse rounded-lg bg-slate-200/70;
+  }
+  .section-title {
+    @apply text-[13px] font-semibold tracking-wide text-slate-500;
+  }
+}
+
+/* 投影モード用：スクロールバーを目立たせない */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  scrollbar-width: none;
+}

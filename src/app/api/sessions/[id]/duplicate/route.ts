@@ -39,16 +39,22 @@ export async function POST(
     .from(sessions)
     .where(and(eq(sessions.courseId, targetCourseId), eq(sessions.isDeleted, false)));
 
-  // 新セッションを挿入（タイトルに「コピー」付与、受付はオープンで開始）
+  // 新セッションを挿入
+  //  - 同じ授業内の複製: タイトルに「（コピー）」を付ける
+  //  - 別の授業（別年度など）への複製: タイトルはそのまま
+  //  - どちらも「学生に非公開」で作成し、受付は開いた状態にしておく
+  const sameCourse = targetCourseId === src.courseId;
   const [newSession] = await db
     .insert(sessions)
     .values({
       courseId: targetCourseId,
-      title: `【コピー】${src.title}`,
+      title: sameCourse ? `${src.title}（コピー）` : src.title,
       promptDescription: src.promptDescription,
       discussionOpen: true,
       isOpen: true,
-      sortOrder: (maxRow?.max ?? -1) + 1,
+      isVisible: false,
+      publishAt: null,
+      sortOrder: Number(maxRow?.max ?? -1) + 1,
     })
     .returning();
 

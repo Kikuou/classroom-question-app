@@ -1,3 +1,4 @@
+import { ensureSchema } from "@/db/ensure-schema";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { likes, questions } from "@/db/schema";
@@ -9,6 +10,7 @@ export async function POST(
   req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  await ensureSchema();
   const { id } = await params;
   const questionId = parseInt(id);
   const { clientId } = await req.json();
@@ -45,6 +47,7 @@ export async function DELETE(
   req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  await ensureSchema();
   const { id } = await params;
   const questionId = parseInt(id);
   const { clientId } = await req.json();

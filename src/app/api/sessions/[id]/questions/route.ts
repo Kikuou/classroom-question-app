@@ -1,3 +1,4 @@
+import { ensureSchema } from "@/db/ensure-schema";
 import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { questions, replies, likes, sessions } from "@/db/schema";
@@ -10,6 +11,7 @@ export async function GET(
   req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  await ensureSchema();
   const { id } = await params;
   const sessionId = parseInt(id);
   const url = new URL(req.url);
@@ -95,6 +97,7 @@ export async function POST(
   req: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
+  await ensureSchema();
   const { id } = await params;
   const sessionId = parseInt(id);
 

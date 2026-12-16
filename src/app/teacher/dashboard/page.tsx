@@ -1,821 +1,360 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-
-interface SessionItem {
-  id: number;
-  courseId: number;
-  title: string;
-  discussionOpen: boolean;
-  sortOrder: number;
-  createdAt: string;
-  isVisible: boolean;
-  publishAt: string | null;
-}
+import {
+  Plus,
+  LogOut,
+  KeyRound,
+  BookOpen,
+  Archive,
+  ArchiveRestore,
+  CopyPlus,
+  CalendarClock,
+  Trash2,
+  MessageCircleQuestion,
+  ChevronRight,
+  ExternalLink,
+} from "lucide-react";
+import { Chip, Menu, Modal, Tabs, CardSkeleton, EmptyState, ErrorState, Spinner, api, toast, cx } from "@/components/ui";
+import { NewCourseDialog, CopyCourseDialog, ChangeYearDialog } from "@/components/teacher/CourseDialogs";
+import { currentAcademicYear, formatAcademicYear, shortAcademicYear } from "@/lib/academic-year";
 
 interface CourseItem {
   id: number;
   name: string;
   isVisible: boolean;
   questionsOpen: boolean;
+  academicYear: number | null;
+  isArchived: boolean;
+  archivedAt: string | null;
+  copiedFromId: number | null;
   pendingCount: number;
-  sessions: SessionItem[];
+  sessionCount: number;
+  liveSessions: { id: number; title: string }[];
 }
 
-const SESSION_PREVIEW = 3; // 最初に表示するセッション数
+const ARCHIVE = "archive";
 
 export default function TeacherDashboardPage() {
   const router = useRouter();
-  const [courses, setCourses] = useState<CourseItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [courses, setCourses] = useState<CourseItem[] | null>(null);
   const [error, setError] = useState("");
+  const [tab, setTab] = useState<string>("");
+  const [newOpen, setNewOpen] = useState(false);
+  const [copyTarget, setCopyTarget] = useState<CourseItem | null>(null);
+  const [yearTarget, setYearTarget] = useState<CourseItem | null>(null);
+  const [pwOpen, setPwOpen] = useState(false);
 
-  // グローバルセッション作成
-  const [showGlobalForm, setShowGlobalForm] = useState(false);
-  const [globalCourseId, setGlobalCourseId] = useState<number | "">("");
-  const [globalTitle, setGlobalTitle] = useState("");
-  const [globalCreating, setGlobalCreating] = useState(false);
-  const [globalError, setGlobalError] = useState("");
-  const globalTitleRef = useRef<HTMLInputElement>(null);
+  const load = useCallback(async () => {
+    const r = await api<CourseItem[]>("/api/courses");
+    if (r.status === 401) return router.replace("/teacher/login");
+    if (r.ok) {
+      setCourses(Array.isArray(r.data) ? r.data : []);
+      setError("");
+    } else setError(r.error ?? "授業一覧を読み込めませんでした");
+  }, [router]);
 
-  // パスワード変更
-  const [showPwForm, setShowPwForm] = useState(false);
-  const [newPw, setNewPw] = useState("");
-  const [pwMsg, setPwMsg] = useState("");
+  useEffect(() => {
+    load();
+  }, [load]);
 
-  const fetchCourses = async () => {
-    setError("");
-    try {
-      const res = await fetch("/api/courses");
-      if (res.status === 401) { router.replace("/teacher/login"); return; }
-      if (res.ok) setCourses(await res.json());
-      else setError("授業一覧の取得に失敗しました");
-    } catch {
-      setError("通信エラーが発生しました。ページを再読み込みしてください。");
-    } finally {
-      setLoading(false);
-    }
+  // 年度タブ（アーカイブ以外にある年度、新しい順）
+  const years = useMemo(() => {
+    const s = new Set<number>();
+    (courses ?? []).filter((c) => !c.isArchived).forEach((c) => s.add(c.academicYear ?? currentAcademicYear()));
+    return Array.from(s).sort((a, b) => b - a);
+  }, [courses]);
+  const archivedCount = (courses ?? []).filter((c) => c.isArchived).length;
+
+  // 初期タブ: 今年度があれば今年度、なければ最新の年度
+  useEffect(() => {
+    if (!courses || tab) return;
+    const cur = currentAcademicYear();
+    setTab(String(years.includes(cur) ? cur : years[0] ?? cur));
+  }, [courses, years, tab]);
+
+  const shown = (courses ?? []).filter((c) =>
+    tab === ARCHIVE ? c.isArchived : !c.isArchived && String(c.academicYear ?? currentAcademicYear()) === tab
+  );
+
+  const patch = async (c: CourseItem, body: Partial<CourseItem>, msg?: string) => {
+    const r = await api(`/api/courses/${c.id}`, { method: "PATCH", json: body });
+    if (r.ok) {
+      setCourses((prev) => prev?.map((x) => (x.id === c.id ? { ...x, ...body } : x)) ?? prev);
+      if (msg) toast(msg);
+    } else toast(r.error ?? "変更できませんでした", "error");
   };
 
-  useEffect(() => { fetchCourses(); }, []);
+  const remove = async (c: CourseItem) => {
+    const ok = confirm(
+      `「${c.name}」（${formatAcademicYear(c.academicYear)}）を完全に削除しますか？\n\nすべての回・問題・学生の回答・質問も削除され、元に戻せません。\n使わなくなった授業は「アーカイブ」にすると、データを残したまま隠せます。`
+    );
+    if (!ok) return;
+    const r = await api(`/api/courses/${c.id}`, { method: "DELETE" });
+    if (r.ok) {
+      setCourses((prev) => prev?.filter((x) => x.id !== c.id) ?? prev);
+      toast("削除しました");
+    } else toast(r.error ?? "削除できませんでした", "error");
+  };
 
   const logout = async () => {
-    await fetch("/api/teacher/logout", { method: "POST" });
+    await api("/api/teacher/logout", { method: "POST" });
     router.push("/teacher/login");
   };
 
-  const changePassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (newPw.length < 4) return;
-    const res = await fetch("/api/teacher/setup", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password: newPw }),
-    });
-    if (res.ok) {
-      setPwMsg("パスワードを変更しました");
-      setNewPw("");
-      setShowPwForm(false);
-    } else {
-      const data = await res.json();
-      setPwMsg(data.error ?? "変更に失敗しました");
-    }
-  };
-
-  // 授業名インライン編集
-  const renameCourse = async (courseId: number, name: string) => {
-    if (!name.trim()) return;
-    const res = await fetch(`/api/courses/${courseId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: name.trim() }),
-    });
-    if (res.ok) {
-      setCourses((prev) => prev.map((c) => c.id === courseId ? { ...c, name: name.trim() } : c));
-    }
-  };
-
-  // セッション名インライン編集
-  const renameSession = async (courseId: number, sessionId: number, title: string) => {
-    if (!title.trim()) return;
-    const res = await fetch(`/api/sessions/${sessionId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: title.trim() }),
-    });
-    if (res.ok) {
-      setCourses((prev) =>
-        prev.map((c) =>
-          c.id === courseId
-            ? { ...c, sessions: c.sessions.map((s) => s.id === sessionId ? { ...s, title: title.trim() } : s) }
-            : c
-        )
-      );
-    }
-  };
-
-  // 公開・非公開切替
-  const toggleVisible = async (courseId: number, current: boolean) => {
-    const res = await fetch(`/api/courses/${courseId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ isVisible: !current }),
-    });
-    if (res.ok) {
-      setCourses((prev) => prev.map((c) => c.id === courseId ? { ...c, isVisible: !current } : c));
-    }
-  };
-
-  // 質問受付切替
-  const toggleQuestionsOpen = async (courseId: number, current: boolean) => {
-    const res = await fetch(`/api/courses/${courseId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ questionsOpen: !current }),
-    });
-    if (res.ok) {
-      setCourses((prev) => prev.map((c) => c.id === courseId ? { ...c, questionsOpen: !current } : c));
-    }
-  };
-
-  // 授業削除
-  const deleteCourse = async (courseId: number, courseName: string) => {
-    if (!confirm(`「${courseName}」を削除しますか？\nセッションと質問データもすべて削除されます。`)) return;
-    const res = await fetch(`/api/courses/${courseId}`, { method: "DELETE" });
-    if (res.ok) setCourses((prev) => prev.filter((c) => c.id !== courseId));
-  };
-
-  // セッション作成
-  const createSession = async (courseId: number, title: string): Promise<boolean> => {
-    if (!title.trim()) return false;
-    const res = await fetch("/api/sessions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: title.trim(), courseId }),
-    });
-    if (res.ok) {
-      const newSession: SessionItem = await res.json();
-      setCourses((prev) =>
-        prev.map((c) => c.id === courseId ? { ...c, sessions: [...c.sessions, newSession] } : c)
-      );
-      return true;
-    }
-    return false;
-  };
-
-  // ディスカッション回答受付切替（ダッシュボードから即時切替）
-  const toggleDiscussion = async (courseId: number, sessionId: number, current: boolean) => {
-    const res = await fetch(`/api/sessions/${sessionId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ discussionOpen: !current }),
-    });
-    if (res.ok) {
-      setCourses((prev) =>
-        prev.map((c) =>
-          c.id === courseId
-            ? {
-                ...c,
-                sessions: c.sessions.map((s) =>
-                  s.id === sessionId ? { ...s, discussionOpen: !current } : s
-                ),
-              }
-            : c
-        )
-      );
-    }
-  };
-
-  // セッション削除
-  const deleteSession = async (courseId: number, sessionId: number) => {
-    if (!confirm("このセッションを削除しますか？（質問データは保持されます）")) return;
-    const res = await fetch(`/api/sessions/${sessionId}`, { method: "DELETE" });
-    if (res.ok) {
-      setCourses((prev) =>
-        prev.map((c) =>
-          c.id === courseId ? { ...c, sessions: c.sessions.filter((s) => s.id !== sessionId) } : c
-        )
-      );
-    }
-  };
-
-  // セッション公開状態トグル
-  const toggleSessionVisible = async (courseId: number, sessionId: number, current: boolean) => {
-    const res = await fetch(`/api/sessions/${sessionId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ isVisible: !current, publishAt: null }),
-    });
-    if (res.ok) {
-      setCourses((prev) =>
-        prev.map((c) =>
-          c.id === courseId
-            ? { ...c, sessions: c.sessions.map((s) => s.id === sessionId ? { ...s, isVisible: !current, publishAt: null } : s) }
-            : c
-        )
-      );
-    }
-  };
-
-  // グローバルセッション作成フォームを開く
-  const openGlobalForm = () => {
-    setGlobalCourseId(courses.length === 1 ? courses[0].id : "");
-    setGlobalTitle("");
-    setGlobalError("");
-    setShowGlobalForm(true);
-    setShowPwForm(false);
-    setTimeout(() => globalTitleRef.current?.focus(), 50);
-  };
-
-  const submitGlobalSession = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!globalTitle.trim() || globalCourseId === "") return;
-    setGlobalCreating(true);
-    setGlobalError("");
-    const ok = await createSession(Number(globalCourseId), globalTitle.trim());
-    setGlobalCreating(false);
-    if (ok) {
-      setShowGlobalForm(false);
-      setGlobalTitle("");
-      setGlobalCourseId("");
-    } else {
-      setGlobalError("作成に失敗しました");
-    }
-  };
+  const tabYear = tab && tab !== ARCHIVE ? Number(tab) : currentAcademicYear();
 
   return (
-    <main className="min-h-screen bg-gray-50">
-      <header className="bg-white border-b sticky top-0 z-10 px-4 py-3">
-        <div className="max-w-2xl mx-auto flex items-center justify-between">
-          <h1 className="font-bold text-gray-800 text-base">授業一覧</h1>
-          <div className="flex items-center gap-3">
-            <button
-              onClick={openGlobalForm}
-              className="text-xs px-3 py-1.5 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700"
-            >
-              + セッション作成
-            </button>
-            <a
-              href="/teacher/courses/new"
-              className="text-xs px-3 py-1.5 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50"
-            >
-              + 新規授業
-            </a>
-            <button
-              onClick={() => { setShowPwForm((v) => !v); setPwMsg(""); setShowGlobalForm(false); }}
-              className="text-xs text-gray-400 hover:text-gray-600"
-            >
-              PW変更
-            </button>
-            <button onClick={logout} className="text-xs text-gray-400 hover:text-gray-600">
-              ログアウト
-            </button>
-          </div>
-        </div>
-        {showGlobalForm && (
-          <div className="max-w-2xl mx-auto mt-2 pb-2">
-            <form onSubmit={submitGlobalSession} className="space-y-2">
-              <div className="flex flex-col sm:flex-row gap-2">
-                <select
-                  value={globalCourseId}
-                  onChange={(e) => setGlobalCourseId(e.target.value === "" ? "" : Number(e.target.value))}
-                  className="flex-1 border border-gray-300 rounded-lg px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-200 bg-white"
-                >
-                  <option value="">授業を選択...</option>
-                  {courses.map((c) => (
-                    <option key={c.id} value={c.id}>{c.name}</option>
-                  ))}
-                </select>
-                <input
-                  ref={globalTitleRef}
-                  type="text"
-                  value={globalTitle}
-                  onChange={(e) => setGlobalTitle(e.target.value)}
-                  onKeyDown={(e) => e.key === "Escape" && setShowGlobalForm(false)}
-                  placeholder="セッション名（例: 第3回 官能基反応）"
-                  className="flex-1 border border-gray-300 rounded-lg px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-200"
-                  maxLength={100}
-                />
-                <button
-                  type="submit"
-                  disabled={globalCreating || !globalTitle.trim() || globalCourseId === ""}
-                  className="text-xs px-4 py-1.5 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-50 shrink-0"
-                >
-                  {globalCreating ? "作成中..." : "作成"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowGlobalForm(false)}
-                  className="text-xs text-gray-400 hover:text-gray-600 shrink-0"
-                >
-                  閉じる
-                </button>
-              </div>
-              {globalError && <p className="text-xs text-red-500">{globalError}</p>}
-            </form>
-          </div>
-        )}
-        {showPwForm && (
-          <div className="max-w-2xl mx-auto mt-2 pb-2">
-            <form onSubmit={changePassword} className="flex items-center gap-2">
-              <input
-                type="password"
-                value={newPw}
-                onChange={(e) => setNewPw(e.target.value)}
-                placeholder="新しいパスワード（4文字以上）"
-                className="flex-1 border border-gray-300 rounded-lg px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-200"
-                autoFocus
+    <main className="min-h-screen pb-16">
+      <header className="sticky top-0 z-20 border-b border-slate-200/80 bg-white/90 backdrop-blur">
+        <div className="mx-auto max-w-4xl px-4 pt-3">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h1 className="text-lg font-bold">授業の管理</h1>
+              <p className="text-[13px] text-slate-500">GW・質問アプリ（教員）</p>
+            </div>
+            <div className="flex items-center gap-1">
+              <button className="btn btn-primary btn-sm" onClick={() => setNewOpen(true)}>
+                <Plus size={18} /> 新しい授業
+              </button>
+              <Menu
+                items={[
+                  { label: "学生の画面を見る", icon: <ExternalLink size={16} />, onClick: () => window.open("/", "_blank") },
+                  { label: "パスワードを変更", icon: <KeyRound size={16} />, onClick: () => setPwOpen(true) },
+                  { label: "ログアウト", icon: <LogOut size={16} />, onClick: logout },
+                ]}
               />
-              <button
-                type="submit"
-                disabled={newPw.length < 4}
-                className="text-xs px-3 py-1.5 bg-gray-800 text-white rounded-lg disabled:opacity-50"
-              >
-                変更
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowPwForm(false)}
-                className="text-xs text-gray-400 hover:text-gray-600"
-              >
-                閉じる
-              </button>
-            </form>
-            {pwMsg && <p className="text-xs mt-1 text-green-600">{pwMsg}</p>}
+            </div>
           </div>
-        )}
+          <Tabs
+            className="mt-2"
+            value={tab}
+            onChange={setTab}
+            items={[
+              ...years.map((y) => ({ value: String(y), label: formatAcademicYear(y) + (y === currentAcademicYear() ? "（今年度）" : "") })),
+              ...(years.length === 0 ? [{ value: String(currentAcademicYear()), label: formatAcademicYear(currentAcademicYear()) }] : []),
+              { value: ARCHIVE, label: <span className="flex items-center gap-1"><Archive size={15} />アーカイブ{archivedCount ? `（${archivedCount}）` : ""}</span> },
+            ]}
+          />
+        </div>
       </header>
 
-      <div className="max-w-2xl mx-auto px-4 py-4 space-y-4">
-        {loading ? (
-          <div className="text-center text-gray-400 py-12 text-sm">読み込み中...</div>
-        ) : error ? (
-          <div className="text-center py-12 space-y-3">
-            <p className="text-red-500 text-sm">{error}</p>
-            <button onClick={fetchCourses} className="text-xs px-4 py-2 bg-gray-800 text-white rounded-lg">再試行</button>
-          </div>
-        ) : courses.length === 0 ? (
-          <div className="text-center py-12">
-            <p className="text-gray-400 text-sm mb-4">まだ授業がありません</p>
-            <a
-              href="/teacher/courses/new"
-              className="inline-block px-6 py-2.5 bg-indigo-600 text-white rounded-lg text-sm font-semibold hover:bg-indigo-700"
-            >
-              最初の授業を作成
-            </a>
+      <div className="mx-auto max-w-4xl px-4 py-5">
+        {error ? (
+          <ErrorState message={error} onRetry={load} />
+        ) : !courses ? (
+          <CardSkeleton rows={3} />
+        ) : shown.length === 0 ? (
+          <div className="card">
+            {tab === ARCHIVE ? (
+              <EmptyState
+                icon={<Archive size={24} />}
+                title="アーカイブした授業はありません"
+                body="使わなくなった授業は、各授業の「…」メニューからアーカイブできます。学生の画面から消えますが、データは残ります。"
+              />
+            ) : (
+              <EmptyState
+                icon={<BookOpen size={24} />}
+                title={`${formatAcademicYear(tabYear)}の授業はまだありません`}
+                body="新しく作るか、前の年度の授業を「別の年度へコピー」すると、問題をそのまま引き継げます。"
+                action={
+                  <button className="btn btn-primary" onClick={() => setNewOpen(true)}>
+                    <Plus size={18} /> 新しい授業
+                  </button>
+                }
+              />
+            )}
           </div>
         ) : (
-          courses.map((c) => (
-            <CourseCard
-              key={c.id}
-              course={c}
-              onRename={(name) => renameCourse(c.id, name)}
-              onToggleVisible={() => toggleVisible(c.id, c.isVisible)}
-              onToggleQuestionsOpen={() => toggleQuestionsOpen(c.id, c.questionsOpen)}
-              onDelete={() => deleteCourse(c.id, c.name)}
-              onCreateSession={(title) => createSession(c.id, title)}
-              onRenameSession={(sId, title) => renameSession(c.id, sId, title)}
-              onDeleteSession={(sId) => deleteSession(c.id, sId)}
-              onManageSession={(sId) => router.push(`/teacher/sessions/${sId}`)}
-              onManageCourse={() => router.push(`/teacher/courses/${c.id}`)}
-              onToggleDiscussion={(sId, cur) => toggleDiscussion(c.id, sId, cur)}
-              onManageQuestions={() => router.push(`/teacher/courses/${c.id}/questions`)}
-              onToggleSessionVisible={(sId, cur) => toggleSessionVisible(c.id, sId, cur)}
-            />
-          ))
+          <>
+            {tab === ARCHIVE && (
+              <p className="mb-4 rounded-xl bg-slate-100 px-4 py-3 text-[14px] text-slate-600">
+                アーカイブした授業は学生の画面に表示されません。回・問題・回答・質問のデータはすべて残っています。
+              </p>
+            )}
+            <div className="grid gap-4 md:grid-cols-2">
+              {shown.map((c) => (
+                <CourseCard
+                  key={c.id}
+                  c={c}
+                  onCopy={() => setCopyTarget(c)}
+                  onChangeYear={() => setYearTarget(c)}
+                  onArchive={(v) =>
+                    patch(c, { isArchived: v }, v ? "アーカイブしました（学生の画面から非表示）" : "アーカイブから戻しました")
+                  }
+                  onToggleVisible={() => patch(c, { isVisible: !c.isVisible }, !c.isVisible ? "学生に公開しました" : "学生に非公開にしました")}
+                  onDelete={() => remove(c)}
+                />
+              ))}
+            </div>
+          </>
         )}
       </div>
+
+      <NewCourseDialog
+        open={newOpen}
+        onClose={() => setNewOpen(false)}
+        defaultYear={tabYear}
+        onCreated={(id) => {
+          setNewOpen(false);
+          router.push(`/teacher/courses/${id}`);
+        }}
+      />
+      <CopyCourseDialog
+        course={copyTarget}
+        onClose={() => setCopyTarget(null)}
+        onCopied={(_id, year) => {
+          setCopyTarget(null);
+          setTab(String(year));
+          load();
+        }}
+      />
+      <ChangeYearDialog
+        course={yearTarget}
+        onClose={() => setYearTarget(null)}
+        onSaved={(year) => {
+          const id = yearTarget?.id;
+          setYearTarget(null);
+          setCourses((prev) => prev?.map((x) => (x.id === id ? { ...x, academicYear: year } : x)) ?? prev);
+        }}
+      />
+      <PasswordDialog open={pwOpen} onClose={() => setPwOpen(false)} />
     </main>
   );
 }
 
-// ─── ヘルパー関数 ─────────────────────────────────────────────────
-
-function isPublishPast(publishAt: string) {
-  return new Date(publishAt) <= new Date();
-}
-
-function isEffectivelyVisible(s: SessionItem) {
-  if (!s.isVisible) return false;
-  if (!s.publishAt) return true;
-  return isPublishPast(s.publishAt);
-}
-
-function formatSchedule(publishAt: string) {
-  const d = new Date(publishAt);
-  return `${d.getMonth() + 1}/${d.getDate()} ${d.getHours().toString().padStart(2, "0")}:${d.getMinutes().toString().padStart(2, "0")}`;
-}
-
-// ─── 授業カード ─────────────────────────────────────────────────
-
 function CourseCard({
-  course,
-  onRename,
+  c,
+  onCopy,
+  onChangeYear,
+  onArchive,
   onToggleVisible,
-  onToggleQuestionsOpen,
   onDelete,
-  onCreateSession,
-  onRenameSession,
-  onDeleteSession,
-  onManageSession,
-  onManageCourse,
-  onToggleDiscussion,
-  onManageQuestions,
-  onToggleSessionVisible,
 }: {
-  course: CourseItem;
-  onRename: (name: string) => void;
+  c: CourseItem;
+  onCopy: () => void;
+  onChangeYear: () => void;
+  onArchive: (v: boolean) => void;
   onToggleVisible: () => void;
-  onToggleQuestionsOpen: () => void;
   onDelete: () => void;
-  onCreateSession: (title: string) => Promise<boolean>;
-  onRenameSession: (sessionId: number, title: string) => void;
-  onDeleteSession: (sessionId: number) => void;
-  onManageSession: (sessionId: number) => void;
-  onManageCourse: () => void;
-  onToggleDiscussion: (sessionId: number, current: boolean) => void;
-  onManageQuestions: () => void;
-  onToggleSessionVisible: (sessionId: number, current: boolean) => void;
 }) {
-  const [expanded, setExpanded] = useState(true);
-  const [showAll, setShowAll] = useState(false);
-
-  const visibleSessions = showAll
-    ? course.sessions
-    : course.sessions.slice(0, SESSION_PREVIEW);
-  const hasMore = course.sessions.length > SESSION_PREVIEW;
-
   return (
-    <div className="bg-white rounded-lg border shadow-sm overflow-hidden">
-      {/* 授業ヘッダー */}
-      <div className="px-4 pt-4 pb-3">
-        <div className="flex items-start gap-2">
-          {/* 折りたたみ + 授業名 */}
-          <button
-            onClick={() => setExpanded((v) => !v)}
-            className="text-gray-300 hover:text-gray-500 mt-0.5 shrink-0 text-lg leading-none"
-            title={expanded ? "折りたたむ" : "展開する"}
-          >
-            {expanded ? "▾" : "▸"}
-          </button>
-          <div className="flex-1 min-w-0">
-            <InlineEdit
-              value={course.name}
-              onSave={onRename}
-              className="font-semibold text-gray-800 text-sm"
-              placeholder="授業名"
-            />
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
-            {course.pendingCount > 0 && (
-              <span className="text-xs bg-amber-100 text-amber-800 font-medium px-2 py-0.5 rounded-full">
-                未対応 {course.pendingCount}
-              </span>
+    <div className={cx("card flex flex-col p-4", c.isArchived && "bg-slate-50/80")}>
+      <div className="flex items-start gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="mb-1 flex flex-wrap items-center gap-1.5">
+            <Chip tone="brand">{shortAcademicYear(c.academicYear)}</Chip>
+            {c.isArchived ? (
+              <Chip tone="neutral">
+                <Archive size={12} /> アーカイブ
+              </Chip>
+            ) : c.isVisible ? (
+              <Chip tone="success">学生に公開</Chip>
+            ) : (
+              <Chip tone="neutral">学生に非公開</Chip>
             )}
-            <button
-              onClick={onToggleQuestionsOpen}
-              title="質問受付のON/OFFを切り替え"
-              className={`text-xs px-2.5 py-1 rounded-full border transition-colors ${
-                course.questionsOpen
-                  ? "border-blue-200 text-blue-600 bg-blue-50 hover:bg-blue-100"
-                  : "border-gray-200 text-gray-400 bg-gray-50 hover:bg-gray-100"
-              }`}
-            >
-              質問{course.questionsOpen ? "受付中" : "締切"}
-            </button>
-            <button
-              onClick={onToggleVisible}
-              title="授業の公開/非公開を切り替え"
-              className={`text-xs px-2.5 py-1 rounded-full border transition-colors ${
-                course.isVisible
-                  ? "border-green-200 text-green-600 bg-green-50 hover:bg-green-100"
-                  : "border-gray-200 text-gray-400 bg-gray-50 hover:bg-gray-100"
-              }`}
-            >
-              {course.isVisible ? "公開中" : "非公開"}
-            </button>
+            {!c.isArchived && !c.questionsOpen && <Chip tone="neutral">質問締切</Chip>}
           </div>
+          <Link href={`/teacher/courses/${c.id}`} className="block text-[17px] font-bold leading-snug text-slate-900 hover:text-brand-700">
+            {c.name}
+          </Link>
+          <p className="mt-0.5 text-[13px] text-slate-500">
+            全{c.sessionCount}回{c.copiedFromId ? " · 前年度からコピー" : ""}
+          </p>
         </div>
+        <Menu
+          items={[
+            { label: "別の年度へコピー", icon: <CopyPlus size={16} />, onClick: onCopy },
+            { label: "年度を変更", icon: <CalendarClock size={16} />, onClick: onChangeYear, hidden: c.isArchived },
+            { label: c.isVisible ? "学生に非公開にする" : "学生に公開する", icon: <BookOpen size={16} />, onClick: onToggleVisible, hidden: c.isArchived },
+            { label: "アーカイブする", icon: <Archive size={16} />, onClick: () => onArchive(true), hidden: c.isArchived },
+            { label: "アーカイブから戻す", icon: <ArchiveRestore size={16} />, onClick: () => onArchive(false), hidden: !c.isArchived },
+            { label: "完全に削除", icon: <Trash2 size={16} />, onClick: onDelete, danger: true },
+          ]}
+        />
       </div>
 
-      {/* セッション一覧（折りたたみ可） */}
-      {expanded && (
-        <div className="border-t">
-          {course.sessions.length === 0 ? (
-            <p className="text-xs text-gray-400 px-4 py-3">セッションがありません</p>
-          ) : (
-            <ul className="divide-y divide-gray-50">
-              {visibleSessions.map((s) => (
-                <SessionRow
-                  key={s.id}
-                  session={s}
-                  onRename={(title) => onRenameSession(s.id, title)}
-                  onManage={() => onManageSession(s.id)}
-                  onDelete={() => onDeleteSession(s.id)}
-                  onToggleDiscussion={() => onToggleDiscussion(s.id, s.discussionOpen)}
-                  onToggleVisible={() => onToggleSessionVisible(s.id, s.isVisible)}
-                />
-              ))}
-            </ul>
-          )}
-
-          {hasMore && !showAll && (
-            <button
-              onClick={() => setShowAll(true)}
-              className="w-full text-xs text-indigo-500 hover:text-indigo-700 py-2 border-t bg-gray-50 hover:bg-indigo-50 transition-colors"
+      {!c.isArchived && c.liveSessions.length > 0 && (
+        <div className="mt-3 space-y-1">
+          {c.liveSessions.slice(0, 2).map((s) => (
+            <Link
+              key={s.id}
+              href={`/teacher/sessions/${s.id}`}
+              className="flex items-center gap-2 rounded-lg bg-emerald-50 px-3 py-2 text-[14px] text-emerald-900 hover:bg-emerald-100"
             >
-              残り {course.sessions.length - SESSION_PREVIEW} 件を表示
-            </button>
-          )}
-          {showAll && hasMore && (
-            <button
-              onClick={() => setShowAll(false)}
-              className="w-full text-xs text-gray-400 hover:text-gray-600 py-2 border-t bg-gray-50 hover:bg-gray-100 transition-colors"
-            >
-              折りたたむ
-            </button>
-          )}
-
-          {/* 新規セッション作成フォーム */}
-          <div className="border-t bg-gray-50 px-4 py-2">
-            <NewSessionForm
-              onSubmit={onCreateSession}
-              onManageCourse={onManageCourse}
-            />
-          </div>
+              <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-500" />
+              <span className="min-w-0 flex-1 truncate">受付中：{s.title}</span>
+              <ChevronRight size={16} className="shrink-0" />
+            </Link>
+          ))}
         </div>
       )}
 
-      {/* 授業フッター（削除 + 質問管理） */}
-      <div className="border-t px-4 py-2 flex items-center justify-between">
-        <button
-          onClick={onManageQuestions}
-          className="text-xs text-indigo-500 hover:text-indigo-700 transition-colors"
-        >
-          質問管理 →
-        </button>
-        <button
-          onClick={onDelete}
-          className="text-xs text-red-400 hover:text-red-600 transition-colors"
-        >
-          この授業を削除
-        </button>
+      <div className="mt-auto flex items-center gap-2 pt-4">
+        {c.isArchived ? (
+          <>
+            <button className="btn btn-secondary btn-sm flex-1" onClick={() => onArchive(false)}>
+              <ArchiveRestore size={16} /> 元に戻す
+            </button>
+            <Link href={`/teacher/courses/${c.id}`} className="btn btn-ghost btn-sm flex-1">
+              中を見る
+            </Link>
+          </>
+        ) : (
+          <>
+            <Link href={`/teacher/courses/${c.id}`} className="btn btn-secondary btn-sm flex-1">
+              回と問題を管理
+            </Link>
+            <Link href={`/teacher/courses/${c.id}/questions`} className="btn btn-secondary btn-sm flex-1">
+              <MessageCircleQuestion size={16} />
+              質問
+              {c.pendingCount > 0 && <span className="rounded-full bg-amber-100 px-1.5 text-xs font-bold text-amber-800">{c.pendingCount}</span>}
+            </Link>
+          </>
+        )}
       </div>
     </div>
   );
 }
 
-// ─── セッション行 ─────────────────────────────────────────────────
-
-function SessionRow({
-  session,
-  onRename,
-  onManage,
-  onDelete,
-  onToggleDiscussion,
-  onToggleVisible,
-}: {
-  session: SessionItem;
-  onRename: (title: string) => void;
-  onManage: () => void;
-  onDelete: () => void;
-  onToggleDiscussion: () => void;
-  onToggleVisible: () => void;
-}) {
+function PasswordDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const [pw, setPw] = useState("");
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    if (open) setPw("");
+  }, [open]);
+  const submit = async () => {
+    if (pw.length < 4) return toast("4文字以上で入力してください", "error");
+    setSaving(true);
+    const r = await api("/api/teacher/setup", { method: "PATCH", json: { password: pw } });
+    setSaving(false);
+    if (r.ok) {
+      toast("パスワードを変更しました");
+      onClose();
+    } else toast(r.error ?? "変更できませんでした", "error");
+  };
   return (
-    <li className="flex items-center gap-2 px-4 py-2.5 hover:bg-gray-50 group">
-      <div className="flex-1 min-w-0 space-y-1">
-        <InlineEdit
-          value={session.title}
-          onSave={onRename}
-          className="text-sm text-gray-800 font-medium"
-          placeholder="セッション名"
-        />
-        {/* 状態バッジ */}
-        <div className="flex items-center gap-1.5 flex-wrap">
-          {/* 回答受付トグル（バッジ兼ボタン） */}
-          <button
-            onClick={onToggleDiscussion}
-            className={`text-xs px-2 py-0.5 rounded-full font-medium border transition-colors ${
-              session.discussionOpen
-                ? "bg-amber-100 text-amber-800 border-amber-200 hover:bg-amber-200"
-                : "bg-gray-100 text-gray-400 border-gray-200 hover:bg-gray-200"
-            }`}
-          >
-            回答{session.discussionOpen ? "受付中" : "締切"}
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="パスワードを変更"
+      footer={
+        <>
+          <button className="btn btn-ghost" onClick={onClose}>
+            キャンセル
           </button>
-          {/* 公開状態バッジ */}
-          {/* 公開予定状態のときはクリックでセッション管理ページへ（スケジュール誤消去防止） */}
-          {/* 公開中・非公開のときはクリックでトグル */}
-          {(() => {
-            const isScheduled = !isEffectivelyVisible(session) && !!session.publishAt && !isPublishPast(session.publishAt);
-            return (
-              <button
-                onClick={() => isScheduled ? onManage() : onToggleVisible()}
-                title={
-                  isScheduled
-                    ? "クリックでスケジュールを変更する"
-                    : isEffectivelyVisible(session) ? "クリックで非公開にする" : "クリックで公開する"
-                }
-                className={`text-xs px-2 py-0.5 rounded-full font-medium border transition-colors ${
-                  isEffectivelyVisible(session)
-                    ? "bg-emerald-100 text-emerald-700 border-emerald-200 hover:bg-emerald-200"
-                    : isScheduled
-                    ? "bg-amber-100 text-amber-700 border-amber-200 hover:bg-amber-200"
-                    : "bg-gray-100 text-gray-400 border-gray-200 hover:bg-gray-200"
-                }`}
-              >
-                {isEffectivelyVisible(session)
-                  ? "公開中"
-                  : isScheduled
-                  ? `🕐 ${formatSchedule(session.publishAt!)}`
-                  : "非公開"}
-              </button>
-            );
-          })()}
-        </div>
-      </div>
-      <div className="flex items-center gap-2 shrink-0">
-        <button
-          onClick={onManage}
-          className="text-xs px-2.5 py-1 bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200 transition-colors"
-        >
-          管理
-        </button>
-        <button
-          onClick={onDelete}
-          className="text-xs text-red-300 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-opacity"
-        >
-          削除
-        </button>
-      </div>
-    </li>
-  );
-}
-
-// ─── インライン編集コンポーネント ─────────────────────────────────
-
-function InlineEdit({
-  value,
-  onSave,
-  className,
-  placeholder,
-}: {
-  value: string;
-  onSave: (v: string) => void;
-  className?: string;
-  placeholder?: string;
-}) {
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(value);
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  const save = () => {
-    const trimmed = draft.trim();
-    if (trimmed && trimmed !== value) onSave(trimmed);
-    else setDraft(value); // キャンセル時は元に戻す
-    setEditing(false);
-  };
-
-  const cancel = () => {
-    setDraft(value);
-    setEditing(false);
-  };
-
-  useEffect(() => {
-    if (editing) inputRef.current?.focus();
-  }, [editing]);
-
-  // 外部からの value 変更に追従
-  useEffect(() => { setDraft(value); }, [value]);
-
-  if (editing) {
-    return (
-      <div className="flex items-center gap-1">
-        <input
-          ref={inputRef}
-          type="text"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") save();
-            if (e.key === "Escape") cancel();
-          }}
-          onBlur={save}
-          className="flex-1 min-w-0 border border-indigo-300 rounded px-2 py-0.5 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-200"
-          maxLength={100}
-        />
-        <button
-          onMouseDown={(e) => { e.preventDefault(); save(); }}
-          className="text-green-500 hover:text-green-700 text-xs font-bold"
-        >
-          ✓
-        </button>
-        <button
-          onMouseDown={(e) => { e.preventDefault(); cancel(); }}
-          className="text-gray-400 hover:text-gray-600 text-xs"
-        >
-          ✕
-        </button>
-      </div>
-    );
-  }
-
-  return (
-    <button
-      onClick={() => { setDraft(value); setEditing(true); }}
-      className={`text-left hover:bg-yellow-50 rounded px-1 -mx-1 transition-colors group/edit ${className ?? ""}`}
-      title="クリックして編集"
+          <button className="btn btn-primary" disabled={saving} onClick={submit}>
+            {saving ? <Spinner /> : "変更する"}
+          </button>
+        </>
+      }
     >
-      {value}
-      <span className="ml-1 text-gray-300 group-hover/edit:text-gray-400 text-xs">✎</span>
-    </button>
-  );
-}
-
-// ─── 新規セッション作成フォーム ───────────────────────────────────
-
-function NewSessionForm({
-  onSubmit,
-  onManageCourse,
-}: {
-  onSubmit: (title: string) => Promise<boolean>;
-  onManageCourse: () => void;
-}) {
-  const [showInput, setShowInput] = useState(false);
-  const [title, setTitle] = useState("");
-  const [creating, setCreating] = useState(false);
-  const [error, setError] = useState("");
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (showInput) inputRef.current?.focus();
-  }, [showInput]);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!title.trim()) return;
-    setCreating(true);
-    setError("");
-    const ok = await onSubmit(title.trim());
-    setCreating(false);
-    if (ok) {
-      setTitle("");
-      setShowInput(false);
-    } else {
-      setError("作成に失敗しました");
-    }
-  };
-
-  if (!showInput) {
-    return (
-      <div className="flex items-center gap-2">
-        <button
-          onClick={() => setShowInput(true)}
-          className="text-xs text-indigo-500 hover:text-indigo-700 font-medium py-0.5"
-        >
-          + セッション追加
-        </button>
-        <button
-          onClick={onManageCourse}
-          className="text-xs text-gray-400 hover:text-gray-600 ml-auto"
-        >
-          並び替え・詳細管理 →
-        </button>
-      </div>
-    );
-  }
-
-  return (
-    <form onSubmit={handleSubmit} className="space-y-1">
-      <div className="flex gap-2">
-        <input
-          ref={inputRef}
-          type="text"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          onKeyDown={(e) => e.key === "Escape" && setShowInput(false)}
-          placeholder="セッション名を入力（例: 第1回 有機化学入門）"
-          className="flex-1 min-w-0 border border-gray-300 rounded-lg px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-200"
-          maxLength={100}
-        />
-        <button
-          type="submit"
-          disabled={creating || !title.trim()}
-          className="text-xs px-3 py-1.5 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-50"
-        >
-          {creating ? "作成中..." : "作成"}
-        </button>
-        <button
-          type="button"
-          onClick={() => { setShowInput(false); setError(""); }}
-          className="text-xs text-gray-400 hover:text-gray-600"
-        >
-          閉じる
-        </button>
-      </div>
-      {error && <p className="text-xs text-red-500">{error}</p>}
-    </form>
+      <label className="label" htmlFor="npw">
+        新しいパスワード（4文字以上）
+      </label>
+      <input id="npw" type="password" autoComplete="new-password" className="input" value={pw} onChange={(e) => setPw(e.target.value)} autoFocus />
+    </Modal>
   );
 }

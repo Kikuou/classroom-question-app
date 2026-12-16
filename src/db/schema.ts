@@ -20,6 +20,11 @@ export const courses = pgTable("courses", {
   password: text("password").notNull(),
   isVisible: boolean("is_visible").default(true).notNull(),
   questionsOpen: boolean("questions_open").default(true).notNull(),
+  // ── 年度・アーカイブ（後から追加した列。既存行は ensureSchema で補完）
+  academicYear: integer("academic_year"), // 西暦の年度（例: 2026 = 令和8年度）
+  isArchived: boolean("is_archived").default(false).notNull(),
+  archivedAt: timestamp("archived_at"),
+  copiedFromId: integer("copied_from_id"), // 年度コピー元の授業ID（記録用）
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -51,6 +56,7 @@ export const questions = pgTable("questions", {
   status: text("status").default("pending").notNull(),
   sortOrder: integer("sort_order").default(0).notNull(),
   isDeleted: boolean("is_deleted").default(false).notNull(),
+  isHighlighted: boolean("is_highlighted").default(false).notNull(), // 「いま回答中」ピン留め
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -101,6 +107,7 @@ export const promptResponses = pgTable(
       .references(() => prompts.id, { onDelete: "cascade" }),
     clientId: text("client_id").notNull(),
     answer: text("answer").notNull(),
+    groupLabel: text("group_label"), // 班名（任意）
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
   (t) => ({
